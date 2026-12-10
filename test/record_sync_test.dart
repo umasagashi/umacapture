@@ -6607,7 +6607,7 @@ void main() {
           ..noRoom = null
           ..limitTheDay(0);
         await syncNowStopsAt('accountDay');
-        expect(find.text('翌日に送るレコード: 1 件'), findsOneWidget, reason: 'R1');
+        expect(find.text('日本時間 9:00 以降に送るレコード: 1 件'), findsOneWidget, reason: 'R1');
         server.limitTheDay(0, scope: 'service');
         await syncNowStopsAt('serviceDay');
 
