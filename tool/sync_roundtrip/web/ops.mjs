@@ -561,13 +561,13 @@ export async function createOps({ cdp, sessionId, config, log }) {
       const { row, cell } = await tableCell(fans, col);
       const hint = cell.find((n) => n.role === 'group');
       // An unrated cell exposes its five stars; a rated one exposes nothing (its stars ignore the pointer).
-      if (hint?.label === 'クリックしてレーティング') {
+      if (hint?.label === 'クリックしてレーティングを付ける') {
         const stars = cell.filter((n) => n.role === 'button').sort((a, b) => a.x - b.x);
         if (stars.length !== 5) throw new Error(`expected 5 stars in the cell, found ${stars.length}`);
         await mouse(stars[Math.ceil(v) - 1].x, row.y, 'left', 0, true);
         await sleep(600);
         const after = (await tableCell(fans, col)).cell.find((n) => n.role === 'group');
-        return { fans, value: v, via: 'cell', rated: after?.label !== 'クリックしてレーティング' };
+        return { fans, value: v, via: 'cell', rated: after?.label !== 'クリックしてレーティングを付ける' };
       }
       // A press on a rated cell opens the rating dialog (measured), but a press on the dialog's stars
       // closed the dialog without saving in every attempt, so changing a rating is not offered.
