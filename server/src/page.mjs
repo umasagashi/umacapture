@@ -118,7 +118,7 @@ export function renderNotFoundPage(kind) {
 ${siteHeader(kind)}
 <main class="site-doc">
 <h1>見つかりませんでした</h1>
-<p>この共有は見つかりませんでした。取り消されたか、URL が違う可能性があります。</p>
+<p>この共有レコードは見つかりませんでした。取り消されたか、URL が違う可能性があります。</p>
 <p><a href="/">umacapture のトップへ</a></p>
 </main>
 </body>

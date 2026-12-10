@@ -561,13 +561,13 @@ export async function createOps({ cdp, sessionId, config, log }) {
       const { row, cell } = await tableCell(fans, col);
       const hint = cell.find((n) => n.role === 'group');
       // An unrated cell exposes its five stars; a rated one exposes nothing (its stars ignore the pointer).
-      if (hint?.label === 'クリックして評価') {
+      if (hint?.label === 'クリックしてレーティング') {
         const stars = cell.filter((n) => n.role === 'button').sort((a, b) => a.x - b.x);
         if (stars.length !== 5) throw new Error(`expected 5 stars in the cell, found ${stars.length}`);
         await mouse(stars[Math.ceil(v) - 1].x, row.y, 'left', 0, true);
         await sleep(600);
         const after = (await tableCell(fans, col)).cell.find((n) => n.role === 'group');
-        return { fans, value: v, via: 'cell', rated: after?.label !== 'クリックして評価' };
+        return { fans, value: v, via: 'cell', rated: after?.label !== 'クリックしてレーティング' };
       }
       // A press on a rated cell opens the rating dialog (measured), but a press on the dialog's stars
       // closed the dialog without saving in every attempt, so changing a rating is not offered.
@@ -652,7 +652,7 @@ export async function createOps({ cdp, sessionId, config, log }) {
       const prefix = { older: '古い方: ', newer: '新しい方: ' }[values];
       const choices = matchNodes(await nodes(), { regex: '^(古い方|新しい方): ' });
       if (choices.length > 0 && !prefix) {
-        await tapNode({ prefix: '何もせずに閉じる' }).catch(() => {});
+        await tapNode({ prefix: '何もせずに閉じます' }).catch(() => {});
         throw new Error(`the pair has values to choose (${choices.map((c) => c.label).join(' / ')}); pass --values older|newer`);
       }
       for (const c of choices.filter((n) => n.label.startsWith(prefix))) await mouse(c.x, c.y, 'left', 0, true);

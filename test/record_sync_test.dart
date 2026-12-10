@@ -6565,9 +6565,9 @@ void main() {
         await settleUntilElapsing(tester, () => saved, describe: 'the memo to be saved');
         const halts = {
           'accountRoom': 'このアカウントの保存容量の上限に達したため、',
-          'serviceRoom': '提供元のサーバーの容量が上限に達したため、',
+          'serviceRoom': 'サーバーの容量が上限に達したため、',
           'accountDay': 'このアカウントの 1 日の上限に達したため、',
-          'serviceDay': '提供元の 1 日の上限に達したため、',
+          'serviceDay': 'サーバーの 1 日の上限に達したため、',
           'deleting': 'アカウントの削除中のため、同期は止まっています。',
         };
         Future<void> syncNowStopsAt(String halt) async {
@@ -6586,7 +6586,7 @@ void main() {
         server.noRoom = 'account_limit';
         await syncNowStopsAt('accountRoom');
         expect(find.textContaining('削除やアーカイブなど容量を使わない変更は送りました。'), findsOneWidget);
-        expect(find.textContaining('待っている統合で無くなるレコードは、統合と一緒に待ちます。'), findsOneWidget);
+        expect(find.textContaining('保留している統合で無くなるレコードは、統合と一緒に保留します。'), findsOneWidget);
         expect(find.text('容量の空きを待っているレコード: 1 件'), findsOneWidget, reason: 'R1');
         // (ii) The counts of what the round kept, and when it synced.
         expect(
@@ -6697,13 +6697,13 @@ void main() {
           ..noRoom = null
           ..paused = true;
         await round();
-        expect(hover(), startsWith('提供元が同期を止めているため、'));
+        expect(hover(), startsWith('サーバー側で同期を止めているため、'));
         expect(hover(), sectionHalt(), reason: 'the line of the section (N8)');
         await round();
         await tester.pump();
         expect(toasts, [
           'このアカウントの保存容量の上限に達したため、容量を使う変更の同期を止めています。',
-          '提供元が同期を止めています。',
+          'サーバー側で同期を止めています。',
         ], reason: 'one toast per stop as it began, though each stop held two rounds, and no other sentence');
 
         // The user syncs now; the server has room and runs again.

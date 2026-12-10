@@ -1557,7 +1557,7 @@ void main() {
       await mountAccount(tester);
       await settleUntilElapsing(tester, () => visibilitySwitch().evaluate().isNotEmpty, describe: 'the visibility');
       expect(tester.widget<Switch>(visibilitySwitch()).value, isFalse);
-      expect(find.text('共有したレコードのページは、オフでも公開されたままです。'), findsOneWidget);
+      expect(find.text('共有ページは、オフでも公開されたままです。'), findsOneWidget);
       expectListActions(findsNothing);
 
       await tester.tap(visibilitySwitch());
@@ -1794,7 +1794,7 @@ void main() {
             _sharesList([]),
           ],
           'ログインしました。ただし、このアカウントに登録できるトレーナー ID の数が上限に達しているため、'
-              'この端末のトレーナー ID は登録されませんでした。この端末で育成したレコードは共有できます。',
+              'この端末のトレーナー ID（ゲーム内のトレーナー ID とは別に、この端末で作る番号）は登録されませんでした。この端末で育成したレコードは共有できます。',
         ),
       ];
       for (final (name, answers, sentence) in cases) {
@@ -2035,7 +2035,7 @@ void main() {
 
         await tester.tap(find.byTooltip('ゲーム内のトレーナー ID を編集'));
         await tester.pumpAndSettle();
-        expect(find.text('共有のページと一覧に表示されます。ほかの人の名前や ID は書かないでください。'), findsOneWidget);
+        expect(find.text('共有ページと一覧に表示されます。ほかの人の名前や ID は書かないでください。'), findsOneWidget);
         expect(find.widgetWithText(TextField, 'トレーナー名'), findsNothing, reason: 'the dialog edits its field only');
         final save = find.widgetWithText(FilledButton, '保存');
         expect(
@@ -2130,7 +2130,7 @@ void main() {
 
         // The three exits: the cancel button, the × and the barrier.
         await tester.tap(find.widgetWithText(OutlinedButton, 'キャンセル'), warnIfMissed: false);
-        await tester.tap(find.byTooltip('保存せずに閉じる').first, warnIfMissed: false);
+        await tester.tap(find.byTooltip('保存せずに閉じます').first, warnIfMissed: false);
         await tester.tapAt(const Offset(4, 4));
         await tester.pump();
         expect(find.text('トレーナー名の編集'), findsOneWidget, reason: 'the dialog waits for the answer');
@@ -2241,7 +2241,7 @@ void main() {
         await mountAccount(tester);
         await tester.tap(find.byTooltip('公開メモを編集'));
         await tester.pumpAndSettle();
-        expect(find.text('この共有のページと一覧に表示されます。'), findsOneWidget);
+        expect(find.text('この共有ページと一覧に表示されます。'), findsOneWidget);
         expect(field(tester, '公開メモ').controller?.text, '古い文', reason: "the edit starts from the list's tagline");
         await tester.enterText(find.widgetWithText(TextField, '公開メモ'), '新しい文');
         await tester.pump();
@@ -2567,7 +2567,7 @@ void main() {
       expect(find.textContaining('残り'), findsNothing, reason: 'the server counts no unit the user knows');
       expect(container.read(recordShareSessionProvider)?.deleting, isTrue);
 
-      await tester.tap(find.byTooltip('削除せずに閉じる'));
+      await tester.tap(find.byTooltip('削除せずに閉じます'));
       await tester.pumpAndSettle();
       expect(find.text('アカウントを削除しています。'), findsOneWidget);
       expect(find.text('削除を再開'), findsOneWidget);

@@ -42,7 +42,7 @@ const TARGETS = {
       const sharedDay = await readSharedDay(db, id);
       return sharedDay === null ? null : { shared_on: dayToIso(sharedDay) };
     },
-    lead: "この共有について",
+    lead: "この共有レコードについて",
     // One issue a share: Sentry's "new issue" alert fires once for a share, and later reports of it
     // add to that issue's count.
     event: (id, facts) => ({

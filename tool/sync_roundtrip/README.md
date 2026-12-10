@@ -165,7 +165,7 @@ their fan count (`700003` or `700,003`), so the table needs a ファン数 colum
 | sync now | `sync-now [--timeout s]` | 「同期しています…」 is gone and 最終同期 changed, or a halt line appeared | no (needs login) |
 | image form | `image-form png\|jpeg\|none` | — (returns `sync-status`) | no (needs login) |
 | sync state and counts | `sync-status` | — : `loggedIn`, `syncOn`, `running`, `counts {restored, split_off, added}`, the sync lines | logged-out branch only |
-| rate | `rate <fans> <0.5\|1.5\|…\|4.5> [--column <title>]` | the cell no longer reads 「クリックして評価」 | yes (unrated cells) |
+| rate | `rate <fans> <0.5\|1.5\|…\|4.5> [--column <title>]` | the cell no longer reads 「クリックしてレーティング」 | yes (unrated cells) |
 | memo | `memo <fans> <text> [--column <title>]`, `memo <fans> --unchanged` | the cell's label is the new memo | yes |
 | archive | `archive <fans> --images none\|jpeg` | the archive progress ended and the row left the list | yes |
 | merge | `merge-list`, then `merge <index> left\|right [--values older\|newer]` | the merge dialog closed | yes (one pair) |
