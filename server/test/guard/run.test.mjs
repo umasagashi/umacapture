@@ -56,7 +56,8 @@ const otherRule = (id = "x1") => ({ id, action: "block", expression: 'http.host 
 /**
  * The outside world of a run. Analytics counts the guard's runs (`runs`) per cell once the cell ended
  * `lagS` before the run, except the cells in `dropped[dataset]`; `usage` maps a cell start to the web
- * Worker's requests (and production's D1 rows), visible on the same delay. The rulesets API holds `rules`
+ * Worker's requests (and production's D1 rows), visible on the same delay. A row of `extra` may carry the
+ * `sampleInterval` a query asking for it is told (1 otherwise). The rulesets API holds `rules`
  * (or no entry point). Every call is recorded in `calls`; every notification in `sent`.
  */
 function cloud(over = {}) {
@@ -125,14 +126,15 @@ function cloud(over = {}) {
     for (const r of raw) {
       if (r.t < from || r.t >= to || (filter !== null && r.eventType !== filter)) continue;
       const b = r.t - (r.t % bucket);
-      const g = groups.get(`${b}|${r.key}`) ?? { b, key: r.key, sum: Object.fromEntries(sums.map((k) => [k, 0])) };
+      const g = groups.get(`${b}|${r.key}`) ?? { b, key: r.key, sum: Object.fromEntries(sums.map((k) => [k, 0])), sampleInterval: 1 };
       for (const k of sums) g.sum[k] += r[k] ?? 0;
+      g.sampleInterval = Math.max(g.sampleInterval, r.sampleInterval ?? 1);
       groups.set(`${b}|${r.key}`, g);
     }
     const time = hour ? "datetimeHour" : "datetimeMinute";
     const keyDim = dataset === "workers" ? "scriptName" : "databaseId";
     const node = dataset === "workers" ? "workersInvocationsAdaptive" : "d1AnalyticsAdaptiveGroups";
-    const out = [...groups.values()].sort((a, b) => a.b - b.b).map((g) => ({ dimensions: { [time]: iso(g.b), [keyDim]: g.key }, sum: g.sum }));
+    const out = [...groups.values()].sort((a, b) => a.b - b.b).map((g) => ({ dimensions: { [time]: iso(g.b), [keyDim]: g.key }, sum: g.sum, ...(q.includes("sampleInterval") ? { avg: { sampleInterval: g.sampleInterval } } : {}) }));
     return { status: 200, body: { data: { viewer: { accounts: [{ [node]: out }] } }, errors: null } };
   };
 
@@ -533,6 +535,23 @@ describe("guard run", () => {
       await update("guard_health", "id = 1", { last_reread_s: T1 - HOUR }).run();
       await runAt(c, T1 + MIN);
       assert.deepEqual(c.perRun, { "workers:false": 1, "d1:false": 1, "workers:true": 1, "d1:true": 1 });
+    });
+
+    test("the hourly re-read asks for the last three UTC days, and a sampled day raises nothing while an exact one does", async () => {
+      const today = dayStart(dayOf(NOW));
+      const [sampled, exact] = [today - DAY, today - 2 * DAY];
+      const c = await armed({ state: { ledger: { from: today - 12 * DAY, to: NOW - 5 * MIN }, healthRow: { last_reread_s: T1 - HOUR } } });
+      for (const d of [sampled, exact]) await db.prepare("INSERT INTO guard_daily VALUES ('production', ?1, 0, 0, 'measured', 0, 13431, 0)").bind(dayOf(d)).run();
+      c.extra.d1.push({ t: sampled + HOUR, key: PROD_DB, rowsRead: 0, rowsWritten: 25_270, sampleInterval: 10 });
+      c.extra.d1.push({ t: exact + HOUR, key: PROD_DB, rowsRead: 0, rowsWritten: 13_500 });
+      await runAt(c, T1);
+      const asked = c.calls.graphql.filter((x) => x.hour).map((x) => [x.dataset, x.variables.f, x.variables.t]);
+      assert.deepEqual(asked, [["workers", iso(today - 2 * DAY), iso(T1)], ["d1", iso(today - 2 * DAY), iso(T1)]]);
+      assert.deepEqual((await all("SELECT rows_written FROM guard_daily ORDER BY day")).map((r) => r.rows_written), [13_500, 13_431]);
+      assert.deepEqual(
+        c.sent.filter((e) => e.name === "ledger_undercount").map((e) => e.extra),
+        [{ env: "production", day: dayOf(exact), column: "rows_written", ledger: 13_431, read: 13_500, raised: 1 }],
+      );
     });
 
     test("the spend comes from the answer that proved the cells: a later, older answer cannot lower it", async () => {

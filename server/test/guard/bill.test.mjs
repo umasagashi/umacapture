@@ -465,7 +465,7 @@ describe("guard billing reconciliation", () => {
     const result = [...dayRows(D(d), { ...USAGE, requests: billed }), ...dayRows(D(d) + DAY)];
     let readDays = await readLedgerDays(db, { fromS: D(d), untilS: NOW }, cfg);
     assert.equal(run({ toS: D(d), result, ledgerDay: (x) => readDays.get(x) ?? null }).verdict, "mismatch");
-    const raw = Array.from({ length: 24 }, (_, h) => ({ dimensions: { datetimeHour: new Date((D(d) + h * HOUR) * 1000).toISOString(), scriptName: "umacapture-web" }, sum: { requests: billed / 24, cpuTimeUs: 0 } }));
+    const raw = Array.from({ length: 24 }, (_, h) => ({ dimensions: { datetimeHour: new Date((D(d) + h * HOUR) * 1000).toISOString(), scriptName: "umacapture-web" }, sum: { requests: billed / 24, cpuTimeUs: 0 }, avg: { sampleInterval: 1 } }));
     assert.match(rereadQuery({ dataset: "workers", fromS: D(d), toS: NOW, accountId: "account", cfg }).query, /datetimeHour/);
     const rows = parseAnalytics({ dataset: "workers", granularity: "hour", status: 200, body: { data: { viewer: { accounts: [{ workersInvocationsAdaptive: raw }] } }, errors: null }, cfg });
     await rereadRaise(db, { dataset: "workers", rows }, NOW, cfg);

@@ -233,15 +233,22 @@ export async function foldDays(db, { minToS }, nowSec, cfg) {
   ]);
 }
 
-/** The range of the hourly re-read: the budget window from W0 to now. */
-export const rereadRange = ({ fromS }, nowSec, cfg) => ({ fromS: Math.max(windowStart(nowSec, cfg), fromS), toS: nowSec });
+/**
+ * The range of the hourly re-read: the last REREAD_DAYS UTC days up to now, never before the ledger's start.
+ * The billing period's start does not cut it: billing reconciliation still compares the last days of a
+ * period after the next one began, and the spend leaves days before its window out by itself.
+ */
+export const rereadRange = ({ fromS }, nowSec, cfg) => ({ fromS: Math.max(dayStart(dayOf(nowSec)) - (cfg.REREAD_DAYS - 1) * 86_400, fromS), toS: nowSec });
 
 /**
  * The hourly re-read of one dataset: `rows` are parseAnalytics' rows at hour granularity (null when the read
  * failed, which changes nothing), summed per environment and UTC day. Every folded day (a guard_daily row)
- * where the re-read is larger in a column is raised to it; nothing is lowered. Returns the raised columns as
- * `{ env, day, column, ledger, read }` (null when the read failed). The re-read is not evidence for any
- * decision: whether it fails or how much it raises, the run's lease is decided from the ledger alone.
+ * where the re-read is larger in a column is raised to it; nothing is lowered. An environment's day to which
+ * any row that is not `exact` contributed is left as it is: the ledger keeps the larger value for good, so
+ * estimates that fall on either side of the usage would only ever push it up. Returns the raised columns as
+ * `{ env, day, column, ledger, read }` (null when the read failed). It runs after the run's lease is
+ * decided, so it changes nothing there; what it raises counts in the same run's billing reconciliation and
+ * in the spend of later runs.
  */
 export async function rereadRaise(db, { dataset, rows }, nowSec, cfg) {
   if (rows === null) return null;
@@ -250,14 +257,16 @@ export async function rereadRaise(db, { dataset, rows }, nowSec, cfg) {
     const env = envOf(dataset, r.key, cfg);
     const day = dayOf(r.t);
     const id = `${env}|${day}`;
-    const t = totals.get(id) ?? { env, day, requests: 0, cpu_us: 0, rows_read: 0, rows_written: 0 };
+    const t = totals.get(id) ?? { env, day, requests: 0, cpu_us: 0, rows_read: 0, rows_written: 0, exact: true };
     for (const k of ["requests", "cpu_us", "rows_read", "rows_written"]) t[k] += r[k] ?? 0;
+    t.exact &&= r.exact === true;
     totals.set(id, t);
   }
   const [x, y] = COLUMNS[dataset];
   const raised = [];
   const statements = [];
   for (const t of totals.values()) {
+    if (!t.exact) continue;
     const read = { requests: t.requests, cpu_ms: Math.ceil(t.cpu_us / 1000), rows_read: t.rows_read, rows_written: t.rows_written };
     const row = await db.prepare(`SELECT ${x}, ${y} FROM guard_daily WHERE env = ?1 AND day = ?2`).bind(t.env, t.day).first();
     if (row === null) continue; // not folded yet

@@ -185,7 +185,7 @@ async function sweep(db, st, ledger, nowSec, cfg) {
   }
 }
 
-/** The hourly re-read of the budget window by hour: raises guard_daily only. Returns the raised columns (empty when not due or failed). */
+/** The hourly re-read of the last REREAD_DAYS days by hour: raises guard_daily only. Returns the raised columns (empty when not due or failed). */
 async function reread(deps, st, ledger, nowSec) {
   const { db, cfg } = deps;
   if (!(await claim(db, "last_reread_s", st.health.last_reread_s, nowSec, cfg.REREAD_STEP_S))) return [];

@@ -1201,6 +1201,11 @@ production about 20 minutes (`D_S`) after the last minute it proved.
   the bill is $0. `umacapture-web-staging` and its D1 are staging; every other script and database
   is production, the guard's own included. It is summed over the billing period, which starts on
   the 22nd (UTC), from one day before the period's start.
+- **The last three days again, every hour** (`REREAD_DAYS`, UTC days, today included). The same two
+  datasets by hour, in case Analytics counted more of a day after the guard had read it. Where a day
+  the ledger has already summed up reads higher, the ledger is raised to it; nothing is lowered.
+  Analytics may answer with estimates from a sample instead of counts, and says so in each row's
+  `sampleInterval`: a day's Workers or D1 figures are used only when every row behind them says 1.
 - **The bill, once a day** (`BILL_STEP_S`): the Billable Usage API, compared with the ledger (below).
 
 ### What rule G closes, and when
@@ -1332,7 +1337,7 @@ guard could not confirm).
 | `probe_lost` | Analytics never returned some of the guard's own events, an hour on | Nothing for one; many mean Analytics is losing events |
 | `probe_rows_mismatch` | A run's own D1 write did not write `PROBE_ROWS` rows; the guard extends nothing | Find out how D1 counts that write now |
 | `ledger_stalled` | A dataset's ledger cannot move on: no run of the guard is recorded past it | Find out why the guard did not run, then `ledger-bridge` |
-| `ledger_undercount` | The hourly re-read found more usage than the ledger held, and raised the ledger | Nothing |
+| `ledger_undercount` | The hourly re-read counted more usage on one of the last three days than the ledger held, and raised the ledger; a sampled estimate never does | Nothing |
 | `unknown_script` | A Worker the guard does not know (`KNOWN_SCRIPTS`) ran in the account; it counts as production | Decide whether it should exist |
 | `entrypoint_missing`, `rule_missing`, `rule_ambiguous`, `rule_tampered` | The custom-rules entry point is missing, or rule G is missing, doubled or not as the guard wrote it | `rule_missing` comes once right after `arm`, until the rule appears. Otherwise read `status` (`last_patch_error`) and the zone's custom rules |
 | `lease_closing_soon` | Production's `open_until_s` is less than 48 hours away: reconciliation has not moved | Read `status` (`bill`) |

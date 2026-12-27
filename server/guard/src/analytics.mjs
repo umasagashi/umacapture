@@ -2,16 +2,19 @@
 // and reading a response never fetch.
 //
 // The run reads each dataset once: Workers by minute x script, D1 by minute x database. The hourly re-read
-// reads the budget window by hour x script and hour x database. No query filters on or groups by
-// eventType: Cloudflare has relabelled the guard's own cron invocations before (from "unknown" to
-// "cron"), and a filter on a label that changes reads an empty answer.
+// reads the last REREAD_DAYS days by hour x script and hour x database, with each row's sample interval.
+// No query filters on or groups by eventType: Cloudflare has relabelled the guard's own cron invocations
+// before (from "unknown" to "cron"), and a filter on a label that changes reads an empty answer.
 
 export const DATASETS = Object.freeze(["workers", "d1"]);
 
-/** The time dimension of each granularity and the length of its bucket in seconds. */
+/**
+ * The time dimension of each granularity, the length of its bucket in seconds, and whether its query also
+ * asks how each row was sampled (`exact` on a row of parseAnalytics).
+ */
 const GRANULARITY = Object.freeze({
-  minute: { dimension: "datetimeMinute", seconds: 60 },
-  hour: { dimension: "datetimeHour", seconds: 3_600 },
+  minute: { dimension: "datetimeMinute", seconds: 60, sampling: false },
+  hour: { dimension: "datetimeHour", seconds: 3_600, sampling: true },
 });
 
 /** Per dataset: the GraphQL node, the dimension naming the script or database, and the sums read (as fields of a row). */
@@ -28,12 +31,12 @@ const iso = (s) => new Date(s * 1000).toISOString().replace(".000Z", "Z");
  */
 export function analyticsQuery({ dataset, granularity, fromS, toS, accountId, cfg }) {
   const shape = SHAPE[dataset];
-  const time = GRANULARITY[granularity].dimension;
+  const { dimension: time, sampling } = GRANULARITY[granularity];
   const sums = Object.values(shape.sums).join(" ");
   const query =
     "query($a: string!, $f: Time!, $t: Time!, $lim: uint64!) { viewer { accounts(filter: {accountTag: $a}) { " +
     `${shape.node}(limit: $lim, filter: {datetime_geq: $f, datetime_lt: $t}, orderBy: [${time}_ASC]) { ` +
-    `dimensions { ${time} ${shape.key} } sum { ${sums} } } } } }`;
+    `dimensions { ${time} ${shape.key} } sum { ${sums} }${sampling ? " avg { sampleInterval }" : ""} } } } }`;
   return { query, variables: { a: accountId, f: iso(fromS), t: iso(toS), lim: cfg.QUERY_LIMIT } };
 }
 
@@ -43,7 +46,9 @@ export const cellsQuery = ({ dataset, fromS, toS, accountId, cfg }) => analytics
 /**
  * The query of the hourly re-read of `dataset`: by hour, then summed per UTC day by the reader. Not by
  * day: Analytics samples a day's aggregate, which then lies anywhere from about half to more than twice
- * what is billed, while hourly aggregates add up to the bill.
+ * what is billed. An hourly aggregate can be sampled too, the more so the older the start of the range, so
+ * the query asks for each row's average sample interval: 1 where every event was counted, larger where
+ * the sums are an estimate.
  */
 export const rereadQuery = ({ dataset, fromS, toS, accountId, cfg }) => analyticsQuery({ dataset, granularity: "hour", fromS, toS, accountId, cfg });
 
@@ -54,6 +59,9 @@ const isCount =(x) => Number.isSafeInteger(x) && x >= 0;
  * or null when the answer is refused: an HTTP status other than 200, any `errors`, a body of another
  * shape, as many rows as the query's limit (more may have been cut off), a bucket time that does not
  * parse or does not start a bucket, or a sum that is not a non-negative whole number.
+ *
+ * A row at hour granularity also carries `exact`: true only when its sample interval is the number 1. A
+ * missing or malformed interval does not refuse the answer; it leaves the row unproven, so not exact.
  */
 export function parseAnalytics({ dataset, granularity, status, body, cfg }) {
   if (status !== 200 || body === null || typeof body !== "object") return null;
@@ -61,7 +69,7 @@ export function parseAnalytics({ dataset, granularity, status, body, cfg }) {
   const accounts = body.data?.viewer?.accounts;
   if (!Array.isArray(accounts) || accounts.length !== 1) return null;
   const shape = SHAPE[dataset];
-  const { dimension, seconds } = GRANULARITY[granularity];
+  const { dimension, seconds, sampling } = GRANULARITY[granularity];
   const raw = accounts[0]?.[shape.node];
   if (!Array.isArray(raw) || raw.length >= cfg.QUERY_LIMIT) return null;
   const rows = [];
@@ -77,6 +85,7 @@ export function parseAnalytics({ dataset, granularity, status, body, cfg }) {
       if (!isCount(x)) return null;
       row[field] = x;
     }
+    if (sampling) row.exact = r?.avg?.sampleInterval === 1;
     rows.push(row);
   }
   return rows;

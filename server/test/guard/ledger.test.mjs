@@ -23,6 +23,7 @@ import {
   readDataset,
   readSpend,
   rereadRaise,
+  rereadRange,
 } from "../../guard/src/ledger.mjs";
 import { dayEnd, dayOf, dayStart, periodStart } from "../../guard/src/time.mjs";
 import { ledgerStalled, queryRange } from "../../guard/src/witness.mjs";
@@ -395,7 +396,7 @@ describe("guard ledger", () => {
     const d = dayOf(NOW - 3 * 86_400);
     await setLedger(dayStart(d) - 86_400, NOW - 2 * MIN);
     await db.prepare("INSERT INTO guard_daily VALUES ('production', ?1, 100, 10, 'measured', 0, 0, 0)").bind(d).run();
-    const hourly = (requests) => [{ t: dayStart(d) + HOUR, key: WEB, requests, cpu_us: 10_000 }];
+    const hourly = (requests) => [{ t: dayStart(d) + HOUR, key: WEB, requests, cpu_us: 10_000, exact: true }];
     assert.deepEqual(await rereadRaise(db, { dataset: "workers", rows: hourly(80) }, NOW, cfg), []);
     assert.equal((await all("SELECT requests FROM guard_daily"))[0].requests, 100);
     const spendBefore = await readSpend(db, { fromS: dayStart(d) - 86_400, tp: NOW - 3 * MIN }, NOW, cfg);
@@ -413,18 +414,38 @@ describe("guard ledger", () => {
     const d = dayOf(NOW - 3 * 86_400);
     const billed = 1_200; // what the bill says production's requests were that day, hour by hour 50
     await db.prepare("INSERT INTO guard_daily VALUES ('production', ?1, 1000, 0, 'measured', 0, 0, 0)").bind(d).run();
-    // Analytics: the hourly aggregates add up to the bill; a daily aggregate is sampled to 2.29 times it.
+    // Analytics: the hourly aggregates are exact and add up to the bill; a daily aggregate is sampled to 2.29 times it.
     const analytics = ({ query }) => {
       const hourly = query.includes("datetimeHour");
       const raw = hourly
-        ? Array.from({ length: 24 }, (_, h) => ({ dimensions: { datetimeHour: new Date((dayStart(d) + h * HOUR) * 1000).toISOString(), scriptName: WEB }, sum: { requests: billed / 24, cpuTimeUs: 0 } }))
-        : [{ dimensions: { date: d, scriptName: WEB }, sum: { requests: Math.round(billed * 2.29), cpuTimeUs: 0 } }];
+        ? Array.from({ length: 24 }, (_, h) => ({ dimensions: { datetimeHour: new Date((dayStart(d) + h * HOUR) * 1000).toISOString(), scriptName: WEB }, sum: { requests: billed / 24, cpuTimeUs: 0 }, avg: { sampleInterval: 1 } }))
+        : [{ dimensions: { date: d, scriptName: WEB }, sum: { requests: Math.round(billed * 2.29), cpuTimeUs: 0 }, avg: { sampleInterval: 10 } }];
       return { data: { viewer: { accounts: [{ workersInvocationsAdaptive: raw }] } }, errors: null };
     };
     const q = rereadQuery({ dataset: "workers", fromS: dayStart(d), toS: NOW, accountId: "account", cfg });
     const rows = parseAnalytics({ dataset: "workers", granularity: "hour", status: 200, body: analytics(q), cfg });
     await rereadRaise(db, { dataset: "workers", rows }, NOW, cfg);
     assert.equal((await all("SELECT requests FROM guard_daily WHERE day = ?1", d))[0].requests, billed);
+  });
+
+  test("one row not proven exact keeps its day's columns from being raised, and only that day's", async () => {
+    const [d1, d2] = [dayOf(NOW - 2 * 86_400), dayOf(NOW - 86_400)];
+    const raw = (d, h, avg) => ({ dimensions: { datetimeHour: new Date((dayStart(d) + h * HOUR) * 1000).toISOString(), scriptName: WEB }, sum: { requests: 100, cpuTimeUs: 0 }, ...avg });
+    const exact = { avg: { sampleInterval: 1 } };
+    for (const avg of [{ avg: { sampleInterval: 1.0157 } }, { avg: { sampleInterval: null } }, { avg: { sampleInterval: "1" } }, {}]) {
+      await db.batch([d1, d2].map((d) => db.prepare("INSERT OR REPLACE INTO guard_daily VALUES ('production', ?1, 150, 0, 'measured', 0, 0, 0)").bind(d)));
+      const body = { data: { viewer: { accounts: [{ workersInvocationsAdaptive: [raw(d1, 1, exact), raw(d1, 2, avg), raw(d2, 1, exact), raw(d2, 2, exact)] }] } }, errors: null };
+      const rows = parseAnalytics({ dataset: "workers", granularity: "hour", status: 200, body, cfg });
+      await rereadRaise(db, { dataset: "workers", rows }, NOW, cfg);
+      assert.deepEqual((await all("SELECT requests FROM guard_daily ORDER BY day")).map((r) => r.requests), [150, 200], JSON.stringify(avg));
+    }
+  });
+
+  test("the re-read's range is not cut at the billing period's start, but is at the ledger's", () => {
+    const now = periodStart(NOW, cfg) + 5 * HOUR;
+    const today = dayStart(dayOf(now));
+    assert.deepEqual(rereadRange({ fromS: 0 }, now, cfg), { fromS: today - 2 * 86_400, toS: now });
+    assert.deepEqual(rereadRange({ fromS: today - 7 * HOUR }, now, cfg), { fromS: today - 7 * HOUR, toS: now });
   });
 
   test("an unknown script counts as production", async () => {

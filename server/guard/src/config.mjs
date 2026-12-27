@@ -45,8 +45,13 @@ export const CFG = Object.freeze({
    * on the remote database umacapture-guard, the same path the guard counts it on.
    */
   PROBE_ROWS: 2,
-  /** The interval of the hourly re-read of the budget window. Provisional. */
+  /** The interval of the hourly re-read. Provisional. */
   REREAD_STEP_S: 3_600,
+  /**
+   * The UTC days the hourly re-read covers, today included. The further back a range starts, the more
+   * likely Analytics answers it with sampled estimates, which the re-read cannot use.
+   */
+  REREAD_DAYS: 3,
   /** Time from the first sight of the rule in its protecting form until it is taken to have reached every edge. Provisional. */
   SETTLE_S: 86_400,
   /** After a create attempt, no new attempt for this long, so a late POST can still show up. Provisional. */
