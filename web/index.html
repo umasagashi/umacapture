@@ -56,6 +56,20 @@
   <link rel="icon" type="image/png" href="favicon.png"/>
 
   <title>umacapture</title>
+
+  <!--
+    Link preview card (X, Discord and the like). Title and description repeat the
+    <title> and the meta description of this page. The image URL is absolute because
+    crawlers do not resolve relative ones, and the card is the small square "summary"
+    because the icon is square.
+  -->
+  <meta property="og:title" content="umacapture">
+  <meta property="og:description" content="umacapture は、殿堂入りウマ娘を画像認識でデータ化して管理する非公式のツールです。ゲームクライアントには影響せず、画面から得られる情報だけを使います。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://umacapture.com/">
+  <meta property="og:image" content="https://umacapture.com/icons/Icon-256.png">
+  <meta name="twitter:card" content="summary">
+
   <link rel="manifest" href="manifest.json">
   <script src="splash/splash.js"></script>
   <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
