@@ -6,7 +6,7 @@
 
 [![release](https://img.shields.io/github/v/release/umasagashi/umacapture)](https://github.com/umasagashi/umacapture/releases/latest)
 [![License](https://img.shields.io/github/license/umasagashi/umacapture)](LICENSE)
-![platform](https://img.shields.io/badge/platform-Windows-blue)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Web-blue)
 
 </div>
 
@@ -14,6 +14,21 @@ umacapture is a software that extracts in-game information from the game [ウマ
 This software is designed not to interfere with the game client or server and is not intended to violate the terms of use.
 
 NOTE: Currently, only supports the game client for the Japanese market.
+
+
+## Which version to use
+
+umacapture comes as a Windows app and as a web app. Both capture the game screen live and import recorded videos
+(H.264 in MP4).
+
+- **Windows app**: [download the latest release](https://github.com/umasagashi/umacapture/releases/latest). Choose this
+  to capture the DMM or Steam client on your PC with an installed app.
+- **Web app (trial release)**: open <https://umacapture.com/>. Choose this to use umacapture without installing
+  anything. It may stop or change without notice, and data stored on the server (shared and synced records) may be
+  lost.
+
+The web app supports desktop Chromium-based browsers and Firefox. Chrome on Android supports only video import, sync,
+managing saved data, and importing and viewing records from share links. iOS is not supported.
 
 
 ## System requirements
