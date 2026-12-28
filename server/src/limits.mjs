@@ -33,16 +33,18 @@ export const DATABASE_BUDGET = 0.8 * D1_DATABASE_BYTES;
 
 /**
  * Upper bound on the sum of `records.charge`: sharing's part of DATABASE_BUDGET, an eighth of it. At
- * DAILY_LIMIT a day, filling it takes at least 1,000,000,000 / 1,048,576, about 954 days. File sync
+ * DAILY_LIMIT a day, filling it takes at least 1,000,000,000 / 5,242,880, about 190 days. File sync
  * never takes what sharing has not used of it, so a database that sync filled still shares.
  */
 export const STORAGE_BUDGET = DATABASE_BUDGET / 8;
 
 /**
- * Upper bound on the charge shared in one UTC day, so that filling STORAGE_BUDGET takes years. At the
- * average real payload (999.5 B) this admits about 460 shares a day.
+ * Upper bound on the charge shared in one UTC day, so that filling STORAGE_BUDGET takes months. At the
+ * average real payload (999.5 B) this admits about 2,300 shares a day without images, and an estimated
+ * 1,580 with them, whose declaration is charged too. Its rows are part of the sum at SYNC_DAILY_ROWS,
+ * which leaves no room to raise it.
  */
-export const DAILY_LIMIT = 1_048_576;
+export const DAILY_LIMIT = 5_242_880;
 
 /**
  * Upper bound on the records one account holds at a time. It bounds an account's list (its JSON and
@@ -51,8 +53,8 @@ export const DAILY_LIMIT = 1_048_576;
 export const ACCOUNT_SHARE_CAP = 300;
 
 /**
- * Upper bound on the charge one account shares in one UTC day: a quarter of DAILY_LIMIT, so one
- * account cannot use up a day by itself.
+ * Upper bound on the charge one account shares in one UTC day: a twentieth of DAILY_LIMIT, so it takes
+ * twenty accounts to use up a day.
  */
 export const ACCOUNT_DAILY_LIMIT = 262_144;
 
@@ -164,7 +166,8 @@ export const SHARE_IMAGE_BUDGET = 200 * 1024 ** 3;
 
 /**
  * Declared bytes of the bundles shared in one UTC day, over every account: about 1,950 typical bundles,
- * four times the shares DAILY_LIMIT admits a day at the average payload. Declared bytes, not what B2 stores.
+ * more than the 1,580 or so shares with images DAILY_LIMIT admits a day, so with typical bundles
+ * DAILY_LIMIT binds first. Declared bytes, not what B2 stores.
  */
 export const SHARE_IMAGE_DAILY_LIMIT = 2 * 1024 ** 3;
 
@@ -359,10 +362,18 @@ export const SYNC_DAILY_READ_ROWS = 50_000_000;
 
 /**
  * D1 rows sync requests write over every account in one UTC day: both environments using it up write
- * 37.2 million of the 50 million rows a month includes. The rest holds sharing's rows (a day of
- * DAILY_LIMIT and the logins, estimated at 33,500 rows, 2.1 million a month for both) and the hourly
- * runs' hides, which no limit counts (SYNC_LEFTOVER_HIDES names at about 3 rows each, 24 runs a day,
- * 4.5 million a month for both), which leaves about 13% for what those estimates miss.
+ * 37.2 million of the 50 million rows a month includes. The rest holds, a month for both environments:
+ * - sharing, 2.0 million: a day of DAILY_LIMIT in the smallest shares with images, each stored and
+ *   unshared the same day, about 2,180 at 15 rows (7 to share, 3 to store the bundle, 5 to unshare,
+ *   measured on the local D1), 32,650 rows a day;
+ * - the logins, 2.0 million: LOGIN_LIMIT at 13 rows, 7 more for each of ACCOUNT_CREATE_LIMIT (both
+ *   measured on the local D1) and one for each session removed once expired, 31,500 rows a day;
+ * - the writes of taglines and profiles, 3.7 million: 60,000 rows a day (TEXT_WRITES_PER_DAY);
+ * - the hourly runs' hides, which no limit counts, 4.5 million: SYNC_LEFTOVER_HIDES names at about 3
+ *   rows each, 24 runs a day;
+ * - the billing guard's own rows, estimated at 0.5 million; it runs once for both.
+ * That is about 49.9 million in all, which leaves about 0.3% for what those estimates miss: raising any
+ * of these limits takes lowering another.
  */
 export const SYNC_DAILY_ROWS = 600_000;
 
@@ -506,8 +517,8 @@ export const ACCOUNT_TEXT_WRITES_PER_DAY = 100;
 /**
  * Those writes over every account in one UTC day: at most 40,000 D1 rows written (all taglines), and
  * at most 20,000 more for the clears that can follow them (2 rows for a tagline, its record and the
- * totals; 1 for a profile), 60,000 in all, under the roughly 100,000 rows a day the plan's monthly rows leave each environment beside SYNC_DAILY_ROWS and
- * sharing.
+ * totals; 1 for a profile), 60,000 in all, under the roughly 62,000 rows a day the plan's monthly rows
+ * leave each environment beside the others summed at SYNC_DAILY_ROWS.
  */
 export const TEXT_WRITES_PER_DAY = 10_000;
 
