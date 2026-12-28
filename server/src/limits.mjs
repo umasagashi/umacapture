@@ -33,8 +33,9 @@ export const DATABASE_BUDGET = 0.8 * D1_DATABASE_BYTES;
 
 /**
  * Upper bound on the sum of `records.charge`: sharing's part of DATABASE_BUDGET, an eighth of it. At
- * DAILY_LIMIT a day, filling it takes at least 1,000,000,000 / 5,242,880, about 190 days. File sync
- * never takes what sharing has not used of it, so a database that sync filled still shares.
+ * DAILY_LIMIT a day, new shares alone take at least 1,000,000,000 / 5,242,880, about 190 days, to fill
+ * it; taglines, whose bytes are charged here and not to the day, shorten that. File sync never takes
+ * what sharing has not used of it, so a database that sync filled still shares.
  */
 export const STORAGE_BUDGET = DATABASE_BUDGET / 8;
 
@@ -372,8 +373,9 @@ export const SYNC_DAILY_READ_ROWS = 50_000_000;
  * - the hourly runs' hides, which no limit counts, 4.5 million: SYNC_LEFTOVER_HIDES names at about 3
  *   rows each, 24 runs a day;
  * - the billing guard's own rows, estimated at 0.5 million; it runs once for both.
- * That is about 49.9 million in all, which leaves about 0.3% for what those estimates miss: raising any
- * of these limits takes lowering another.
+ * That is about 49.9 million, so raising any of these limits takes lowering another. It is an estimate,
+ * not a bound: it leaves out the rows forgetLeftovers deletes (sync_refs.mjs), the reports and the
+ * switches of a list's visibility, none of which a row limit counts. What bounds the bill is the guard.
  */
 export const SYNC_DAILY_ROWS = 600_000;
 
@@ -517,7 +519,8 @@ export const ACCOUNT_TEXT_WRITES_PER_DAY = 100;
 /**
  * Those writes over every account in one UTC day: at most 40,000 D1 rows written (all taglines), and
  * at most 20,000 more for the clears that can follow them (2 rows for a tagline, its record and the
- * totals; 1 for a profile), 60,000 in all, under the roughly 62,000 rows a day the plan's monthly rows
+ * totals; 1 for a profile), 60,000 in all when the clears fall on the same day (a clear of an earlier
+ * day's text adds to the day it is made), under the roughly 62,000 rows a day the plan's monthly rows
  * leave each environment beside the others summed at SYNC_DAILY_ROWS.
  */
 export const TEXT_WRITES_PER_DAY = 10_000;
