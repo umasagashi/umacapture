@@ -1231,6 +1231,13 @@ Worker.
   whole host closes. Production's limit each billing period is its base: $10 as the guard's first
   migration sets it, changed with `limit production --base`. The guard never takes an environment
   out of `tripped`; only `open` does.
+- **Production is run with a base of $40** (`limit production --base 40`, which counts from the next
+  billing period). The base is set so that the daily limits in `server/src/limits.mjs` bind before
+  the guard does. The guard counts at list prices, with nothing taken off for what the plan includes,
+  so at $10 it would close production on use the daily limits admit: file sync using up
+  `SYNC_DAILY_ROWS` every day costs $0.60 a day in rows written alone, which reaches stage A ($8) in
+  14 days. Production using up every daily limit for a whole billing period is estimated at about $30,
+  page views not counted, below stage A at $40 ($32).
 - **Staging** (`Es`) is closed outside a test window. `open staging` opens one with its own
   allowance, for at most 8 hours; staging closes at the window's end, and trips at the allowance.
 - **When the guard cannot measure** — Analytics does not answer or leaves out some of the guard's
