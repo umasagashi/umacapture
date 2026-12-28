@@ -1616,6 +1616,10 @@ bash tool/cloudflare/publish_modules.sh                           # no zip: re-p
   a GET of the new archive; only then does phase 2 switch the pointer and the alias together. A
   phase 2 that cannot be verified is answered by deploying phase 1 again. When the live pointer
   already names the archive (a re-publish), phase 1 is skipped and the run deploys once.
+- **Waiting for the edge.** For a short while after a deploy, a request may still be answered by the
+  version before it. Each URL checked after a deploy is retried for up to 120 seconds, and the run
+  prints `not yet the deployed version` for each retry. That line alone is not a failure; the run
+  fails only when a URL still does not match at the end of its time.
 - **Name tables, between the two phases.** Before phase 2, on both paths (a new archive and a
   re-publish), the run appends the names the archive adds to the D1 of production and then of
   staging, with `tool/cloudflare/load_share_tables.py --archive`, from the same bytes phase 1

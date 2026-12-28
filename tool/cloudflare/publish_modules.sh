@@ -18,6 +18,13 @@
 # new archive; only then does phase 2 switch the pointer and the alias together.
 # A phase 2 that cannot be verified is answered by deploying phase 1 again.
 #
+# While a deploy spreads over the edge, each request may be answered by the new
+# version or the one before it, so one URL serving the new version says nothing
+# about the next. Every check made on the public URL after a deploy is therefore
+# retried for up to VERIFY_WAIT_SECONDS of its own. The checks on what is read
+# before the first deploy are made once: a failure there has published nothing,
+# and the run can simply be started again.
+#
 # Archives already published stay published: a client may hold a pointer it
 # read earlier and fetch the archive it names later, so every archive the live
 # deploy.json lists is fetched back from the public URL, checked against its
@@ -118,8 +125,9 @@ DATA_VERIFY_ROOT="${DATA_VERIFY_ROOT:-https://data.umacapture.com}"
 # none changes what is verified.
 ENV_FILE="${PUBLISH_ENV_FILE:-$SCRIPT_DIR/.env}"
 BACKUP_ROOT="${PUBLISH_BACKUP_ROOT:-$SCRIPT_DIR/.publish-backup}"
-# The edge may take a moment to switch versions; retry a mismatching
-# deploy.json for this long before failing.
+# How long each URL checked after a deploy may keep answering with something
+# else (the version before, while the edge switches) before the check fails.
+# Counted per URL, so phase 2, which checks three, may wait three times this.
 VERIFY_WAIT_SECONDS="${PUBLISH_VERIFY_WAIT_SECONDS:-120}"
 RETRY_INTERVAL_SECONDS="${PUBLISH_RETRY_INTERVAL_SECONDS:-10}"
 RETENTION_DAYS=30
@@ -192,18 +200,24 @@ cors_authorizes() {
   return 1
 }
 
-# wait_for_deploy_json <file>: the verify host serves exactly this deploy.json,
-# retried for VERIFY_WAIT_SECONDS while the edge switches versions.
-wait_for_deploy_json() {
-  local want_sha want_size deadline
-  want_sha="$(sha_of "$1")"
-  want_size="$(size_of "$1")"
+# wait_until_served <url> <expected sha256> <expected size>: matches_file into
+# $WORK/verify, retried for VERIFY_WAIT_SECONDS while the edge switches versions.
+# Every check of a deployed URL goes through here. On success the headers in
+# $WORK/verify are those of the response that matched.
+wait_until_served() {
+  local deadline
   deadline=$(( $(date +%s) + VERIFY_WAIT_SECONDS ))
-  while ! matches_file "$DATA_VERIFY_ROOT/deploy.json" "$want_sha" "$want_size" "$WORK/verify"; do
+  while ! matches_file "$1" "$2" "$3" "$WORK/verify"; do
     [[ "$(date +%s)" -lt "$deadline" ]] || return 1
-    echo "    deploy.json not yet the new version ($VERIFY_ERROR), retrying in ${RETRY_INTERVAL_SECONDS}s..."
+    echo "    not yet the deployed version ($VERIFY_ERROR), retrying in ${RETRY_INTERVAL_SECONDS}s..."
     sleep "$RETRY_INTERVAL_SECONDS"
   done
+}
+
+# wait_for_deploy_json <1|2>: the verify host serves that phase's deploy.json.
+wait_for_deploy_json() {
+  local file="$WORK/phase$1/deploy.json"
+  wait_until_served "$DATA_VERIFY_ROOT/deploy.json" "$(sha_of "$file")" "$(size_of "$file")"
 }
 
 # ---- 0. Preflight ----------------------------------------------------------
@@ -468,9 +482,9 @@ if [[ "$SKIP_PHASE1" == 0 ]]; then
   stage_phase 1
   "$WRANGLER" deploy -c "$WRANGLER_CONFIG" \
     || fail "phase 1 deploy failed. The pointer was not changed."
-  wait_for_deploy_json "$WORK/phase1/deploy.json" \
+  wait_for_deploy_json 1 \
     || fail "phase 1 is not served: $VERIFY_ERROR. The pointer was not changed."
-  matches_file "$DATA_VERIFY_ROOT/$VERSIONED_KEY" "$SHA" "$SIZE" "$WORK/verify" \
+  wait_until_served "$DATA_VERIFY_ROOT/$VERSIONED_KEY" "$SHA" "$SIZE" \
     || fail "the new archive failed verification: $VERIFY_ERROR. The pointer was not changed."
   cors_authorizes "$WORK/verify/headers" \
     || fail "the new archive: $VERIFY_ERROR. The pointer was not changed."
@@ -498,15 +512,15 @@ done
 step "6. Phase 2: pointer and alias"
 # verify_phase2: deploy.json, the pointer byte for byte, the alias, CORS.
 verify_phase2() {
-  wait_for_deploy_json "$WORK/phase2/deploy.json" \
-    && matches_file "$DATA_VERIFY_ROOT/$POINTER_KEY" "$POINTER_SHA" "$POINTER_SIZE" "$WORK/verify" \
+  wait_for_deploy_json 2 \
+    && wait_until_served "$DATA_VERIFY_ROOT/$POINTER_KEY" "$POINTER_SHA" "$POINTER_SIZE" \
     && cors_authorizes "$WORK/verify/headers" \
-    && matches_file "$DATA_VERIFY_ROOT/$ALIAS_KEY" "$SHA" "$SIZE" "$WORK/verify"
+    && wait_until_served "$DATA_VERIFY_ROOT/$ALIAS_KEY" "$SHA" "$SIZE"
 }
 # verify_phase1: deploy.json and the current pointer byte for byte.
 verify_phase1() {
-  wait_for_deploy_json "$WORK/phase1/deploy.json" \
-    && matches_file "$DATA_VERIFY_ROOT/$POINTER_KEY" "$LIVE_POINTER_SHA" "$(size_of "$LIVE_POINTER")" "$WORK/verify"
+  wait_for_deploy_json 1 \
+    && wait_until_served "$DATA_VERIFY_ROOT/$POINTER_KEY" "$LIVE_POINTER_SHA" "$(size_of "$LIVE_POINTER")"
 }
 stage_phase 2
 PHASE2_ERROR=""

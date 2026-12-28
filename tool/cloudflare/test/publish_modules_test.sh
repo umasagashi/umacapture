@@ -19,6 +19,11 @@
 # fails); STUB_CORRUPT_URL serves its body with one byte appended; the deploy
 # numbers in STUB_DEPLOY_FAIL exit non-zero and change nothing; those in
 # STUB_DEPLOY_CORRUPT are served without their deploy.json.
+# STUB_STALE is an edge still switching versions: a list of <n>:<path>:<count>,
+# each answering the first <count> GETs of <path> after deploy <n> as the
+# version before that deploy did (404 for a path it lacked), logged as
+# "stale <url>". The fake wrangler keeps that version in
+# $STUB_WEB/.previous/<host>/.
 #
 # Every world starts as the R2 bucket the Worker replaces: a pointer, the
 # archive it names, the alias, a legacy archive no pointer names, and no
@@ -65,6 +70,10 @@
 #       published archive's bytes after phase 1 and before phase 2, also on a
 #       re-publish; a refusal for either target leaves the pointer unchanged;
 #       --dry-run loads nothing
+#  (22) an edge still answering with the previous version after deploy.json is
+#       the new one: the new archive, the pointer and the alias are each waited
+#       for; a pointer that stays old past the wait deploys phase 1 again,
+#       whose pointer is waited for in the same way
 #
 # Run from Git Bash:  bash tool/cloudflare/test/publish_modules_test.sh
 # Needs python (to build the test archives), git, jq, unzip, sha256sum.
@@ -139,6 +148,10 @@ tree="$PWD/build/data-site"
 echo "deploy $n pointer=$(sha256sum "$tree/umacapture/version_info.json" | cut -d' ' -f1)" >> "$STUB_LOG"
 for f in ${STUB_DEPLOY_FAIL:-}; do [[ "$f" == "$n" ]] && { echo "stub: deploy refused" >&2; exit 1; }; done
 host="$STUB_WEB/${STUB_DEPLOY_HOST:-data.umacapture.com}"
+previous="$STUB_WEB/.previous/${host##*/}"
+rm -rf "$previous"
+mkdir -p "$previous" "$host"
+cp -R "$host/." "$previous/"
 rm -rf "$host"
 mkdir -p "$host"
 cp -R "$tree/." "$host/"
@@ -165,6 +178,16 @@ rest="${url#https://}"
 host="${rest%%/*}"
 path="/${rest#*/}"
 src="$STUB_WEB/$host$path"
+for s in ${STUB_STALE:-}; do
+  IFS=: read -r stale_deploy stale_path stale_count <<<"$s"
+  [[ "$method" == GET && "$path" == "$stale_path" ]] || continue
+  [[ "$(cat "$STUB_LOG.deploys" 2>/dev/null)" == "$stale_deploy" ]] || continue
+  # The GETs of this URL since the last deploy, this one included.
+  gets="$(awk -v get="curl GET $url" '/^deploy /{n=0} $0==get{n++} END{print n+0}' "$STUB_LOG")"
+  (( gets <= stale_count )) || continue
+  echo "stale $url" >> "$STUB_LOG"
+  src="$STUB_WEB/.previous/$host$path"
+done
 if [[ -n "${STUB_FAIL_URL:-}" && "$url" == "$STUB_FAIL_URL" ]]; then
   code="$STUB_FAIL_CODE"
   if [[ "$code" == 000 ]]; then
@@ -245,7 +268,9 @@ new_world() {
   : > "$STUB_LOG"
 }
 # run_scenario [args...]: publishes ZIP_UNDER_TEST (default new.zip; "none"
-# passes no zip, "empty" an empty argument). Sets RC, LOG, OUT.
+# passes no zip, "empty" an empty argument). VERIFY_WAIT_UNDER_TEST and
+# RETRY_INTERVAL_UNDER_TEST are the script's wait and retry interval in seconds
+# (default 0: every check is made once). Sets RC, LOG, OUT.
 run_scenario() {
   local zip_args=("${ZIP_UNDER_TEST:-$FIX/new.zip}")
   case "${ZIP_UNDER_TEST:-}" in
@@ -257,7 +282,8 @@ run_scenario() {
   set +e
   printf '%s\n' "${REPLY_UNDER_TEST-yes}" | PATH="$BIN:$PATH" \
     PUBLISH_ENV_FILE="$FIX/.env" PUBLISH_BACKUP_ROOT="$WORLD/backup" \
-    PUBLISH_VERIFY_WAIT_SECONDS=0 PUBLISH_RETRY_INTERVAL_SECONDS=0 \
+    PUBLISH_VERIFY_WAIT_SECONDS="${VERIFY_WAIT_UNDER_TEST:-0}" \
+    PUBLISH_RETRY_INTERVAL_SECONDS="${RETRY_INTERVAL_UNDER_TEST:-0}" \
     bash "$REPO/$SCRIPT_REL" ${zip_args[@]+"${zip_args[@]}"} "$@" > "$WORLD/out.txt" 2>&1
   RC=$?
   set -e
@@ -690,6 +716,28 @@ for failing in production staging; do
 done
 new_world tables_dry; f0=$FAILED; run_scenario --dry-run
 check "--dry-run: no table load" never "tables "
+dump_on_failure "$f0"
+
+echo "(22) an edge still answering with the previous version"
+stale_urls() { sed -n 's/^stale //p' "$LOG" | tr '\n' ' '; }
+new_world stale_then_new; f0=$FAILED
+STUB_STALE="1:/$(vkey "$NEW_SHA"):1 2:/$PKEY:1 2:/$AKEY:1" VERIFY_WAIT_UNDER_TEST=60 run_scenario --yes
+check "late new version: exits 0" [ "$RC" = 0 ]
+check "late new version: deploys twice" [ "$(deploys)" = 2 ]
+check "late new version: the archive, the pointer and the alias each answered old once" \
+  [ "$(stale_urls)" = "$LIVE/$(vkey "$NEW_SHA") $LIVE/$PKEY $LIVE/$AKEY " ]
+dump_on_failure "$f0"
+# The wait has to run out once here, so it is short, but long enough for the
+# one retry the returned pointer needs.
+new_world stale_past_wait; f0=$FAILED
+STUB_STALE="2:/$PKEY:9999 3:/$PKEY:1" VERIFY_WAIT_UNDER_TEST=5 RETRY_INTERVAL_UNDER_TEST=1 run_scenario --yes
+check "pointer old past the wait: exits non-zero" [ "$RC" != 0 ]
+check "pointer old past the wait: phase 1 is deployed again" [ "$(deploys)" = 3 ]
+check "pointer old past the wait: the served pointer is the old one" same "$EDGE/$PKEY" "$FIX/old_pointer.json"
+check "pointer old past the wait: the returned pointer answered phase 2 once" \
+  [ "$(sed -n '/^deploy 3 /,$p' "$LOG" | grep -c '^stale ')" = 1 ]
+check "pointer old past the wait: reports the pointer's mismatch and phase 1 restored" \
+  grep -q "phase 2 failed ($LIVE/$PKEY: body sha256 .*phase 1 was deployed again and verified" "$OUT"
 dump_on_failure "$f0"
 
 echo
