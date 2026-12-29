@@ -1668,8 +1668,18 @@ class CaptureEventView extends ConsumerWidget {
     );
   }
 
+  /// Opens the record table on [recordId], in the record set that holds it now: a duplicate can be of an archived
+  /// record, and a merge can have moved the record since the event was recorded. A record neither set holds any more
+  /// opens the table with nothing to focus.
   void _openInTable(BuildContext context, WidgetRef ref, String recordId) {
-    ref.read(charaDetailFocusRecordProvider.notifier).set(recordId);
+    final held = heldRecordIn(
+      active: ref.read(charaDetailRecordStorageLoaderProvider).value ?? const [],
+      archived: ref.read(charaDetailArchiveStorageLoaderProvider).value ?? const [],
+      id: recordId,
+    );
+    if (held != null) {
+      requestRecordFocus(ref.base, RecordFocusRequest(recordId, held.source));
+    }
     AutoTabsRouter.of(context).navigate(const CharaDetailRoute());
   }
 }
@@ -1716,28 +1726,25 @@ class WebCaptureTutorialDialog extends StatelessWidget {
       child: CardDialog(
         usePageView: false,
         scrollableContent: true,
-        content: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('$base.introduction'.tr()),
-              const SizedBox(height: 12),
-              _TutorialWindowTitle(text: '$base.dmm_window_title'.tr()),
-              const SizedBox(height: 4),
-              _TutorialWindowTitle(text: '$base.steam_window_title'.tr()),
-              const SizedBox(height: 12),
-              // The picker's own options are what this warns about, and the constraint is Gecko's:
-              // `monitorTypeSurfaces: exclude` / `displaySurface: window` are honoured by Chromium
-              // and ignored by Firefox, which therefore still offers whole monitors -- and a whole
-              // monitor gives recognition no window frame to trim from. Shown to everyone rather
-              // than sniffed for, because it is worded as a condition the reader can check and
-              // costs a Chromium reader one line they can ignore. Post-selection validation would
-              // be the alternative, but Firefox does not implement `getSettings().displaySurface`.
-              Text('$pickerBase.share_picker_hint_firefox'.tr(), style: Theme.of(context).textTheme.bodySmall),
-            ],
-          ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$base.introduction'.tr()),
+            const SizedBox(height: 12),
+            _TutorialWindowTitle(text: '$base.dmm_window_title'.tr()),
+            const SizedBox(height: 4),
+            _TutorialWindowTitle(text: '$base.steam_window_title'.tr()),
+            const SizedBox(height: 12),
+            // The picker's own options are what this warns about, and the constraint is Gecko's:
+            // `monitorTypeSurfaces: exclude` / `displaySurface: window` are honoured by Chromium
+            // and ignored by Firefox, which therefore still offers whole monitors -- and a whole
+            // monitor gives recognition no window frame to trim from. Shown to everyone rather
+            // than sniffed for, because it is worded as a condition the reader can check and
+            // costs a Chromium reader one line they can ignore. Post-selection validation would
+            // be the alternative, but Firefox does not implement `getSettings().displaySurface`.
+            Text('$pickerBase.share_picker_hint_firefox'.tr(), style: Theme.of(context).textTheme.bodySmall),
+          ],
         ),
       ),
     );

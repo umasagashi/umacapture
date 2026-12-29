@@ -1,13 +1,24 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:flutter/foundation.dart';
 
+import '/src/chara_detail/archive_executor_shared.dart';
 import '/src/chara_detail/chara_detail_record.dart';
+import '/src/chara_detail/record_archive_state.dart';
+import '/src/chara_detail/record_binding.dart';
+import '/src/chara_detail/record_body.dart';
+import '/src/chara_detail/record_export_shape.dart';
+import '/src/chara_detail/record_notes.dart';
+import '/src/chara_detail/record_operation.dart';
+import '/src/chara_detail/record_sync_merge.dart';
+import '/src/chara_detail/value_write_time.dart';
+import '/src/chara_detail/storage.dart';
 import '/src/core/fs/web_record_persistence.dart';
 import '/src/core/fs/record_recovery_gate.dart';
 import '/src/core/fs/web_record_write_transaction.dart';
 import '/src/core/path_entity.dart';
+import '/src/core/utils.dart';
 import '/src/core/storage/long_read_registry.dart';
 
 /// Why a record the zip carried was not written into the store.
@@ -15,20 +26,10 @@ import '/src/core/storage/long_read_registry.dart';
 /// A closed set, and every member owes the user a sentence
 /// (`pages.chara_detail.import.refused.*`): a record that was in the zip and is
 /// not in the table afterwards is a record the user has to be told about, and
-/// "how many failed" is not enough — [alreadyArchived] calls for no action at
-/// all, while [notStored] is a real loss. Collapsing the two into a count would
-/// leave the common one reading as a fault.
+/// "how many failed" is not enough — [duplicateOfExisting] calls for no action
+/// at all, while [notStored] is a real loss. Collapsing the two into a count
+/// would leave the common one reading as a fault.
 enum RecordImportRefusal {
-  /// The same record id already lives under `archive/`, so publishing it into
-  /// `active/` would put one record in two stores at once
-  /// ([WebRecordWriteResult.blockedByOtherStore]).
-  ///
-  /// The expected outcome of re-importing a zip exported from the archive view:
-  /// the interchange format packs every record under `chara_detail/active/<id>/`
-  /// regardless of the store it came from. The copy the user already has is left
-  /// byte-for-byte untouched, so the correct advice is "nothing to do".
-  alreadyArchived,
-
   /// The store already holds a record with this one's contents under a different
   /// id, so writing it would put the same chara in the table twice.
   ///
@@ -97,6 +98,10 @@ class RecordZipTooLargeException extends FormatException {
   const RecordZipTooLargeException(super.message);
 }
 
+/// The device's records an import reads before its batch ([RecordZipService._donorsFor]): id → binding, and id → the
+/// image files of those a record of the zip can take images from.
+typedef _Donors = ({Map<String, RecordBinding?> bindings, Map<String, Map<String, Uint8List>> images});
+
 /// Imports record zips into the record store.
 ///
 /// Two layouts are accepted, because the app produces both:
@@ -117,12 +122,12 @@ class RecordZipTooLargeException extends FormatException {
 /// through the async filesystem backend, so the same code path lands records in
 /// OPFS on web and on disk on desktop.
 ///
-/// A record id already present under `active/` is overwritten (the writes
-/// replace the individual files), matching the design's "uuid collision =
-/// overwrite" rule. A record id already present under `archive/` is *refused*
-/// instead — one id belongs to one store — and comes back in
-/// [RecordImportResult.refusals] as [RecordImportRefusal.alreadyArchived] so the
-/// caller can say so rather than dropping the record without a word.
+/// Each record is made the record the zip carries ([_importPublication]): its
+/// body, the ids it absorbed and its archive state are the zip's, it lands in
+/// the store that state is held in — taken out of the other store where that
+/// one held it, as one id belongs to one store — and its images follow its body.
+/// The ratings, memos and dismissed pairs of the id are not in the record
+/// directory and are not touched.
 ///
 /// The service also builds the same layout back out ([export]), so an exported
 /// zip re-imports without loss and stays byte-compatible with the Stage-4
@@ -134,16 +139,16 @@ class RecordZipService {
   ///
   /// Reads every file in each record directory through the async filesystem
   /// backend — so the same code path reads records from OPFS on web and from
-  /// disk on desktop — and packs them under `chara_detail/active/<uuid>/<file>`,
+  /// disk on desktop — and packs them, as the export table says
+  /// (`recordFileForExport`), under `chara_detail/active/<uuid>/<file>`,
   /// where `<uuid>` is the record directory's own name. Entries are STORED
   /// (uncompressed) to match the harness exactly; the record files are already
   /// PNG/JPEG/JSON, so deflate would gain little.
   ///
   /// The `active/` segment is a fixed part of the interchange format regardless
-  /// of the source the directories came from, so a zip exported from the archive
-  /// view names the active store on re-import (mirroring [import]) — which the
-  /// write transaction then refuses while the archived copy still exists, and
-  /// [import] reports as [RecordImportRefusal.alreadyArchived].
+  /// of the source the directories came from: the store a record is in follows
+  /// from its archive state, which `archive.json` carries, and [import] places
+  /// it by that.
   ///
   /// [declaration] is required and has no default for the same reason the gate's
   /// own argument does: this method reads every file of every record it is given
@@ -152,6 +157,7 @@ class RecordZipService {
   /// two legs rather than a decision.
   static Future<Uint8List> export(
     List<DirectoryPath> recordDirs, {
+    required RefBase ref,
     RecordRecoveryGate? recoveryGate,
     required LongReadDeclaration declaration,
   }) async {
@@ -168,15 +174,29 @@ class RecordZipService {
       declaration: declaration,
       () async {
         final archive = Archive();
+        // The binding goes out with each record, placed first where the record
+        // carries none; the zip carries it even where `record.json` could not
+        // be rewritten.
+        final recordJsons = await placeRecordBindingsUnlocked(ref, recordDirs);
         for (final dir in recordDirs) {
           final recordId = dir.name;
-          // Record directories are flat (the nine per-record files, no nested
-          // directories), so every listed entry is a file; read each through the
-          // async backend and store it verbatim.
+          final recordJson = recordJsons[dir.path];
+          // Record directories are flat (the per-record files, no nested
+          // directories), so every listed entry is a file; each is packed as the
+          // export table says, and one it leaves on the device is not read.
           await for (final entry in dir.list()) {
-            final bytes = await entry.asFilePath.readAsBytes();
+            if (recordFileExportOf(entry.name) == RecordFileExport.left) continue;
+            final stored = entry.name == 'record.json' && recordJson != null
+                ? recordJson
+                : await entry.asFilePath.readAsBytes();
+            final bytes = recordFileForExport(entry.name, stored);
+            if (bytes == null) continue;
             final name = "chara_detail/active/$recordId/${entry.name}";
             archive.addFile(ArchiveFile.noCompress(name, bytes.length, bytes));
+          }
+          if (await exportedArchiveNoteOf(dir) case final note?) {
+            final name = "chara_detail/active/$recordId/$recordArchiveNoteName";
+            archive.addFile(ArchiveFile.noCompress(name, note.length, note));
           }
         }
         return ZipEncoder().encodeBytes(archive);
@@ -310,6 +330,28 @@ class RecordZipService {
         bytes: fileName == "record.json" ? _upgradedRecordJson(content) : content,
       ));
     }
+    final result = await importFiles(files, storageDir, persistence: persistence, isDuplicate: isDuplicate);
+    return RecordImportResult(
+      recordIds: result.recordIds,
+      skippedEntries: skipped,
+      refusals: result.refusals,
+      acceptedRecords: result.acceptedRecords,
+    );
+  }
+
+  /// Writes the record files [files] into the store under [storageDir], each record as the record its files hold
+  /// ([_importPublication]), and returns which records were written and which were refused: the way into the store
+  /// that every import shares, whatever brought the files — a zip ([import]) or a shared record's link
+  /// (`record_link_import.dart`) —, so the duplicate rule, the images and the archive state are decided once.
+  ///
+  /// [files] are trusted to be record files by name (`relativeSegments` one segment, a record id one directory):
+  /// the caller is the one that validated where they came from. [RecordImportResult.skippedEntries] is zero.
+  static Future<RecordImportResult> importFiles(
+    List<RecordPersistenceFile> files,
+    DirectoryPath storageDir, {
+    WebRecordPersistence? persistence,
+    bool Function(CharaDetailRecord record, Iterable<CharaDetailRecord> stored)? isDuplicate,
+  }) async {
     final grouped = <String, List<RecordPersistenceFile>>{};
     for (final file in files) {
       grouped.putIfAbsent(file.recordId, () => <RecordPersistenceFile>[]).add(file);
@@ -336,7 +378,9 @@ class RecordZipService {
       return records;
     }
 
+    final donors = await _donorsFor(storageDir, grouped, store);
     final refusals = <String, RecordImportRefusal>{};
+    final written = <String, CharaDetailRecord>{};
     // The whole zip goes to the store as one batch -- one acquisition, every
     // record lock taken once -- and the duplicate rule is asked inside it, as
     // each record is reached. The rule asks "is an equivalent copy already in
@@ -350,23 +394,292 @@ class RecordZipService {
     final result = await store.persistFiles(
       storageDir,
       files,
-      shouldPublish: duplicateRule == null
-          ? null
-          : (recordId, committed) {
-              final record = decoded[recordId];
-              if (record == null) return true;
-              if (!duplicateRule(record, recordsOf(committed))) return true;
-              refusals[recordId] = RecordImportRefusal.duplicateOfExisting;
-              return false;
-            },
+      plan: (recordId, payload, committed) async {
+        final record = decoded[recordId];
+        if (duplicateRule != null && record != null && duplicateRule(record, recordsOf(committed))) {
+          refusals[recordId] = RecordImportRefusal.duplicateOfExisting;
+          return null;
+        }
+        final planned = await _importPublication(storageDir, recordId, payload, donors);
+        if (planned.record case final writtenRecord?) written[recordId] = writtenRecord;
+        return planned.publication;
+      },
     );
     refusals.addAll(_refusals(result));
     return RecordImportResult(
       recordIds: result.committedIds,
-      skippedEntries: skipped,
+      skippedEntries: 0,
       refusals: refusals,
-      acceptedRecords: recordsOf(result.committedIds),
+      acceptedRecords: [for (final id in result.committedIds) ?(written[id] ?? decoded[id])],
     );
+  }
+
+  /// How the record [recordId], whose files the zip carries as [payload], is published over the record the device
+  /// holds of that id, and the record its `record.json` then holds (null where the zip's does not decode).
+  ///
+  /// What [syncImport] decides is written ([R4-6], [R4-8] 5), read from the device's record and the zip, and lowered
+  /// into the files of the record:
+  ///
+  /// * **The body** goes into `record.json` ([composeBodyImport]). The zip's binding is the one it carries; a zip of an
+  ///   older build carries none, and it is then worked out from the images the zip carries, or known for none of them
+  ///   where it carries no image. The device's binding is the one its record carries, or worked out from its images
+  ///   where the two hold the same content.
+  /// * **The absorbed ids** are the zip's `merged_ids.json`, and none where it carries none.
+  /// * **The archive state** is the one the zip's `archive.json` notes — normal where it carries none — and goes into
+  ///   the device's note ([importedArchiveNote]). The record lands in the store of that state, and its images take the
+  ///   form that state holds them in.
+  /// * **The images** are the zip's, the device's as they are, or those of the device's that the zip's binding names
+  ///   with the rest taken from [donors] ([recordImagesBoundBy]); `trainee.jpg`, cut from the factor image, goes with
+  ///   it. An image's geometry (`<image>.json`) goes with its forms; of a form placed — the zip's, or one taken from
+  ///   [donors] — it is written from the body's geometry ([recordGeometryFiles]).
+  ///
+  /// Nothing the zip carries of a time is read, nor its relation bonus, which only the device that resolved it holds.
+  /// The files the export table leaves on a device are not taken from the zip either ([recordFileExportOf]).
+  static Future<({RecordPublication publication, CharaDetailRecord? record})> _importPublication(
+    DirectoryPath storageDir,
+    String recordId,
+    List<RecordPersistenceFile> payload,
+    _Donors donors,
+  ) async {
+    final carried = {for (final file in payload) file.relativeSegments.join('/'): file.bytes};
+    final dataRoot = storageDir / 'chara_detail';
+    final archived = dataRoot / 'archive' / recordId;
+    final active = dataRoot / WebRecordWriteTransaction.activeStoreName / recordId;
+    final localDir = await active.exists() ? active : (await archived.exists() ? archived : null);
+    final localInArchive = localDir != null && localDir.path == archived.path;
+
+    final state = exportedArchiveState(carried[recordArchiveNoteName]);
+    final store = state == RecordArchiveState.normal ? WebRecordWriteTransaction.activeStoreName : 'archive';
+    final note = localDir == null ? RecordArchiveNote.empty : await readRecordArchiveNote(localDir);
+    final heldStage = switch (localDir == null ? null : note.valueIn(archiveStore: localInArchive)) {
+      final held? => (value: held.state.option, time: held.writtenAt),
+      null => null,
+    };
+    final asIs = [
+      for (final MapEntry(:key, :value) in carried.entries)
+        if (recordFileExportOf(key) == RecordFileExport.asIs)
+          (recordId: recordId, relativeSegments: [key], bytes: value),
+    ];
+    Future<void> shape(DirectoryPath published) => shapeArchivedImagesUnlocked(published, state);
+    final afterCommit = state == RecordArchiveState.normal ? null : shape;
+    RecordPersistenceFile? noteFileOf(SyncValue<ArchiveImageOption?>? stage) =>
+        switch (importedArchiveNote(stage, note)) {
+          final bytes? => (recordId: recordId, relativeSegments: const [recordArchiveNoteName], bytes: bytes),
+          null => null,
+        };
+
+    final imported = _decodeRecordJson(carried['record.json']);
+    if (imported == null) {
+      final noteFile = noteFileOf(syncImportStage(heldStage, state.option, writeAt: valueWriteTime));
+      // A body this build cannot read is no body to weigh against the device's: the files go as the zip has them,
+      // and the loader judges the record.
+      final recordJson = (recordId: recordId, relativeSegments: const ['record.json'], bytes: carried['record.json']!);
+      return (
+        publication: (
+          files: [recordJson, ...asIs, ?noteFile],
+          removals: const <String>{},
+          store: store,
+          fromOtherStore: true,
+          afterCommit: afterCommit,
+        ),
+        record: null,
+      );
+    }
+    final local = localDir == null ? null : await _readLocalRecord(localDir);
+    final carriesImages = carried.keys.any(isRecordImageFile);
+    // A record whose binding is not worked out — one a zip from before the binding carries, or one the device holds
+    // from before it — has it worked out here, with the geometry and the icon, from the images it comes with.
+    final importedImages = imported.metadata.binding != null
+        ? _imagesOf(imported)
+        : (carriesImages
+              ? await compute(recordBodyImagesOf, {
+                  for (final MapEntry(:key, :value) in carried.entries)
+                    if (isRecordImageFile(key)) key: value,
+                })
+              : null);
+    final localImages = local == null || localDir == null
+        ? null
+        : local.metadata.binding != null
+        ? _imagesOf(local)
+        : (recognizedContentKey(local) == recognizedContentKey(imported)
+              ? await computeRecordBodyImages(localDir)
+              : null);
+    final plan = syncImport(
+      recordId,
+      (body: _bodyOf(imported, importedImages), stage: state.option, carriesImages: carriesImages),
+      body: switch (local) {
+        final local? => (value: _bodyOf(local, localImages), time: local.metadata.bodyWrittenAt),
+        null => (value: null, time: null),
+      },
+      stage: heldStage,
+      others: donors.bindings,
+      writeAt: valueWriteTime,
+    );
+    final record = composeBodyImport(local, imported, body: plan.body, writes: plan.writesBody);
+
+    final removals = <String>{if (!carried.containsKey(mergedIdsFileName)) mergedIdsFileName};
+    final localFiles = localDir == null ? const <String, Uint8List>{} : await readRecordImageFiles(localDir);
+    final Map<String, Uint8List> taken;
+    // The image files the record holds once it is published, and of those the ones placed from the zip or another
+    // record, whose geometry is written from the body's.
+    final Set<String> holds;
+    final Iterable<String> placed;
+    switch (plan.images) {
+      case SyncImagesCarried():
+        removals.addAll(localFiles.keys);
+        taken = const {};
+        holds = {...carried.keys.where(isRecordImageFile)};
+        placed = holds;
+      case SyncImagesKept():
+        taken = const {};
+        holds = const {};
+        placed = const [];
+      case SyncImagesBound(:final sources):
+        final bound = await recordImagesBoundBy(plan.body.binding, localFiles, [
+          for (final source in sources) donors.images[source] ?? const {},
+        ]);
+        removals.addAll(localFiles.keys.toSet().difference(bound.kept));
+        taken = bound.taken;
+        holds = {...bound.kept, ...taken.keys};
+        placed = taken.keys;
+    }
+    final geometryFiles = recordGeometryFiles(plan.body.geometry, placed: placed, holds: holds);
+    return (
+      publication: (
+        files: [
+          (recordId: recordId, relativeSegments: const ['record.json'], bytes: record.toRecordJsonBytes()),
+          for (final file in asIs)
+            if (!geometryFiles.containsKey(file.relativeSegments.join('/'))) file,
+          ?noteFileOf(plan.stage),
+          for (final MapEntry(key: name, value: bytes) in {...taken, ...geometryFiles}.entries)
+            (recordId: recordId, relativeSegments: [name], bytes: bytes),
+        ],
+        removals: removals,
+        store: store,
+        fromOtherStore: true,
+        afterCommit: afterCommit,
+      ),
+      record: record,
+    );
+  }
+
+  /// The body of [record] as sync carries it ([syncBodyOf]), with the binding, geometry and icon of [images]: those it
+  /// carries ([_imagesOf]), or those worked out of its images where it carries none; none where neither is.
+  static SyncBody _bodyOf(CharaDetailRecord record, RecordBodyImages? images) {
+    final body = syncBodyOf(record);
+    return SyncBody(
+      body.content,
+      binding: images?.binding,
+      geometry: images?.geometry,
+      icon: images?.icon,
+      parents: body.parents,
+      time: body.time,
+    );
+  }
+
+  /// The binding, geometry and icon [record] carries.
+  static RecordBodyImages _imagesOf(CharaDetailRecord record) =>
+      (binding: record.metadata.binding, geometry: record.metadata.geometry, icon: record.metadata.icon);
+
+  /// The device's records an import of the records [grouped] can take images from ([SyncImagesBound]): the binding of
+  /// each record of either store — null where it is not worked out, or its `record.json` cannot be read — and the
+  /// image files of each one [syncImageDonors] gives for a record of the zip that can take images
+  /// ([syncImportTakesImages]). Nothing is read where no record of the zip can.
+  ///
+  /// Read before the batch, each record under its own lock ([WebRecordPersistence.readRecord]), let go of before the
+  /// next is taken and before the batch's acquisition, which takes only the locks of the records it publishes: no
+  /// lock is taken inside another. A record that changes between this read and the publication — archived, deleted,
+  /// written over, by another operation or by this batch — is not read again. What a record takes from these bytes is
+  /// what its binding names in them ([recordImagesBoundBy] hashes them against it), so only the images of the zip's
+  /// body land, whatever the record read from holds by then; a record no longer there, or no longer holding them, has
+  /// still held them on this device.
+  static Future<_Donors> _donorsFor(
+    DirectoryPath storageDir,
+    Map<String, List<RecordPersistenceFile>> grouped,
+    WebRecordPersistence store,
+  ) async {
+    final taking = <({String id, RecordBinding? binding})>[];
+    for (final MapEntry(key: id, value: files) in grouped.entries) {
+      final carried = {for (final file in files) file.relativeSegments.join('/'): file.bytes};
+      final imported = _decodeRecordJson(carried['record.json']);
+      if (imported == null) continue;
+      final binding = imported.metadata.binding;
+      final zip = (
+        body: _bodyOf(imported, _imagesOf(imported)),
+        stage: exportedArchiveState(carried[recordArchiveNoteName]).option,
+        carriesImages: carried.keys.any(isRecordImageFile),
+      );
+      if (syncImportTakesImages(zip)) taking.add((id: id, binding: binding));
+    }
+    final donors = (bindings: <String, RecordBinding?>{}, images: <String, Map<String, Uint8List>>{});
+    if (taking.isEmpty) return donors;
+    final dataRoot = storageDir / 'chara_detail';
+    for (final name in [WebRecordWriteTransaction.activeStoreName, 'archive']) {
+      final storeDir = dataRoot / name;
+      if (!await storeDir.exists()) continue;
+      await for (final entry in storeDir.list()) {
+        if (entry is! DirectoryPath || donors.bindings.containsKey(entry.name)) continue;
+        final id = entry.name;
+        try {
+          await store.readRecord(storageDir, id, () async {
+            if (!await entry.exists()) return;
+            final binding = (await _readRecordOrNull(entry))?.metadata.binding;
+            final images = taking.any((t) => syncImageDonors(t.id, t.binding, {id: binding}).isNotEmpty)
+                ? await readRecordImageFiles(entry)
+                : null;
+            donors.bindings[id] = binding;
+            if (images != null) donors.images[id] = images;
+          }, declaration: _readsTheImagesOfARecord);
+        } catch (error, stackTrace) {
+          // A record that cannot be read is one the import takes no image from; the records of the zip are still the
+          // user's to import.
+          logger.w('The import reads no image of $id: it could not be read.', error, stackTrace);
+        }
+      }
+    }
+    return donors;
+  }
+
+  static const _readsTheImagesOfARecord = LongReadDeclaration.none(
+    reason: 'reads the record.json and images of one record and lets go; the import above owns the window',
+  );
+
+  /// The record in [directory], or null where it holds none this build can read, logged.
+  static Future<CharaDetailRecord?> _readRecordOrNull(DirectoryPath directory) async {
+    final file = directory.filePath('record.json');
+    try {
+      if (!await file.exists()) return null;
+      return CharaDetailRecord.fromRecordJson(await file.readAsString());
+    } catch (error, stackTrace) {
+      logger.w(
+        'The record.json of ${directory.name} could not be read; its images are told by their bytes.',
+        error,
+        stackTrace,
+      );
+      return null;
+    }
+  }
+
+  static CharaDetailRecord? _decodeRecordJson(Uint8List? bytes) {
+    if (bytes == null) return null;
+    try {
+      return CharaDetailRecord.fromRecordJson(utf8.decode(bytes));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The record the device holds in [directory], or null where it holds none this build can read — which an import
+  /// then writes over as it would over no record.
+  static Future<CharaDetailRecord?> _readLocalRecord(DirectoryPath directory) async {
+    final file = directory.filePath('record.json');
+    try {
+      if (!await file.exists()) return null;
+      return CharaDetailRecord.fromRecordJson(await file.readAsString());
+    } catch (error, stackTrace) {
+      logger.w('The record.json of ${directory.name} could not be read; the import writes over it.', error, stackTrace);
+      return null;
+    }
   }
 
   /// The record [files] carries in its `record.json`, or `null` when it carries
@@ -404,8 +717,8 @@ class RecordZipService {
     }
   }
 
-  /// The non-committed half of [result], classified into the reasons the import
-  /// UI has a sentence for.
+  /// The non-committed half of [result], as the reason the import UI has a
+  /// sentence for: every record the store did not write is [RecordImportRefusal.notStored].
   ///
   /// Walks the *statuses* — the store's own record of what it was asked to write
   /// — rather than the failure map, so a record that neither committed nor
@@ -414,10 +727,7 @@ class RecordZipService {
   static Map<String, RecordImportRefusal> _refusals(WebRecordPersistenceResult result) {
     return {
       for (final id in result.statuses.keys)
-        if (!result.committed(id))
-          id: result.failures[id] == WebRecordWriteResult.blockedByOtherStore
-              ? RecordImportRefusal.alreadyArchived
-              : RecordImportRefusal.notStored,
+        if (!result.committed(id)) id: RecordImportRefusal.notStored,
     };
   }
 

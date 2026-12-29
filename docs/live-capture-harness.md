@@ -36,16 +36,17 @@ golden it is compared against is the same file `integration_golden.player_standa
 | `test_driver/app.dart` | the driver-enabled entry point. Its `request_data` handler answers `harness_state` with the running app's state as data (see *Multi-clip scenarios*). |
 | `tool/live_capture_test/annotate_stops.py` | offline clip annotation (the `*.stops.json` sidecar). |
 | `tool/live_capture_test/stops_schema.py` | what a stop frame *is*, imported by both the sidecar's writer and its reader so the two cannot drift. No dependencies — the two scripts' own dependency sets are disjoint, which is why it is its own module. |
-| `tool/live_capture_test/test_stops_validation.py` | unit tests for the refusals: the sidecar's frame numbers and tab coverage (`validate_stops`), and the verdict's own preconditions (`expectation_failure`, `attribution_failure`, `run_validity_failures`). Pure functions over parsed JSON, so `uv run` it directly — no clip, player or app involved. |
+| `tool/live_capture_test/test_stops_validation.py` | unit tests for the refusals: the sidecar's frame numbers and tab coverage (`validate_stops`), the verdict's own preconditions (`expectation_failure`, `attribution_failure`, `run_validity_failures`), and the comparison of a stored record with its golden (`main()` over a made-up store). No run behind any of them, so `uv run` it directly — no clip, player or app involved. |
 | `tool/live_capture_test/compare_frames.py`, `fidelity_run.sh` | the player's own regression check: every captured frame bit-identical to some source frame, in order, **and the capture advanced through the source** (`--min-advance-ratio`, default 0.5 — without it a presenter that froze on one frame satisfies the first two conditions vacuously). Re-run after any change to `mimic_player.cpp`. |
 | `tool/live_capture_test/run_mimic.cmd`, `run_capture.cmd` | launchers that `cd` into `native/cmake-build-release` first (both binaries resolve their config paths relative to it). |
 
 ## Prerequisites
 
 * **FVM Flutter SDK** at `.fvm/flutter_sdk` — the harness calls `.fvm/flutter_sdk/bin/flutter.bat`.
-* **The VS18 toolset the CMake cache pins** (14.51.36231). `native/cmake-build-release` was
-  configured with it; building the player from a different default `vcvars` produces unresolved
-  symbols that look like a code problem and are not.
+* **The MSVC toolset the CMake cache pins.** `native/cmake-build-release` records the compiler it
+  was configured with; building the player from a `vcvars` of another version produces unresolved
+  symbols that look like a code problem and are not. Read the version off the cache, and create the
+  directory when it is missing or its toolset is no longer installed: see *The mimic player* below.
 * **`uv`** — every script carries PEP 723 inline metadata, so `uv run <script>` needs nothing else.
 * **`ffmpeg` / `ffprobe` on PATH**, the *full* builds — used by `annotate_stops.py` and
   `compare_frames.py`. The stripped builds lack the decoders.
@@ -69,11 +70,31 @@ Both binaries must be built **from the current working tree in the current sessi
 
 ### The mimic player
 
+The player is built in `native/cmake-build-release`, which is gitignored and may not exist. Look up
+the toolset its cache was configured with (PowerShell):
+
+```powershell
+Select-String 'CMAKE_CXX_COMPILER:' native\cmake-build-release\CMakeCache.txt   # …/MSVC/<version>/bin/…
 ```
-call "…\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cd native\cmake-build-release
-cmake . && cmake --build . --target umacapture_mimic_player
-```
+
+* **The cache exists and `…\VC\Tools\MSVC\<version>` is installed** — build in place with that
+  version:
+
+  ```
+  call "…\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=<version>
+  cd native\cmake-build-release
+  cmake . && cmake --build . --target umacapture_mimic_player
+  ```
+
+* **There is no cache, or its `<version>` is no longer installed** (a Visual Studio update can
+  replace it) — the directory is a build output: delete it if it is there, and configure it anew
+  with the default toolset. From `native`:
+
+  ```
+  call "…\VC\Auxiliary\Build\vcvars64.bat"
+  cmake -G Ninja -S . -B cmake-build-release -DCMAKE_BUILD_TYPE=Release
+  cmake --build cmake-build-release --target umacapture_mimic_player
+  ```
 
 The player lives under `native/tool/` and not `native/src/` on purpose: `tool/web_deps.json` takes
 its source digest over `native/src`, `native/vendor` and `native/wasm`, so a new file under `src/`
@@ -134,8 +155,8 @@ that produced no output at all. *"The run produced nothing"* and *"the run was s
 nothing"* are different claims and a comparison against an empty expectation cannot tell them apart,
 so `scenario_run.py` refuses the empty expectation — in `preflight`, before it launches anything,
 because the fault is in the scenario's inputs and not in what the app did. Text that is not JSON,
-and JSON that is not a list of records, are refused there for the same reason: `collect_records` can
-only ever produce a list, so neither is something the app could match, and letting them through
+and JSON that is not a list of records, are refused there for the same reason:
+`collect_app_records` can only ever produce a list, so neither is something the app could match, and letting them through
 would report the scenario's own broken input as a recognition failure. **An empty result is a
 legitimate expectation elsewhere, and the repository already has a way to say so**:
 `native/test/integration/cases.json` writes `expect_records: 0` *instead of* a golden — with
@@ -156,9 +177,16 @@ too old to know the flag reports no id and is refused rather than trusted, and `
 is now read as well — a process tree killed by `taskkill /F /T` did not finish, whatever it left.
 
 Normalisation is not reimplemented: `native/test/integration/run.py` is imported and its
-`collect_records` / `normalize` / `_sort_key` / `_dumps` are called on the app's scratch storage
-tree, so the four volatile keys (`record_id`, `trainer_id`, `captured_date`, `recognizer_version`),
-the record ordering and the byte-exact serialisation are the golden suite's by construction.
+`normalize` / `_sort_key` / `_dumps` are called on the records in the app's scratch storage tree, so
+the four volatile keys (`record_id`, `trainer_id`, `captured_date`, `recognizer_version`), the record
+ordering and the byte-exact serialisation are the golden suite's by construction.
+
+**What is read is not the golden suite's.** A golden holds the recognizer's result, the
+`recognized.json` a CLI run leaves. The app composes that file into `record.json` and deletes it, so
+`collect_app_records` reads `record.json` and takes out the `metadata` fields the app adds that no
+golden states. `APP_METADATA_KEYS` in `tool/stored_record.py` is the list, with what writes each. Any other
+field stays in the comparison: a field added to the app's `Metadata` makes every scenario whose
+records carry it a mismatch until someone decides whether it belongs in that list or in the goldens.
 
 Artefacts go to `testdata/harness/runs/` and never into the repository:
 `scenario_result_<tag>.json` (the verdict, with each reason code under `clip_findings`),
@@ -333,7 +361,8 @@ one the verdict compares. What the app does across records:
   linked grandparent it is `0`, so C3's and C4's child records carry `"relation_bonus": 0`.
 * **a refused duplicate adds no record**: C5 names `player_standard_5.json` unchanged.
 * **a merge leaves one record** with the enhanced content and the older record's id and date,
-  both of which normalisation drops: C6's golden equals the enhanced clip's single-clip golden.
+  both of which normalisation drops, and with the binding, geometry and icon the merge places, which
+  `APP_METADATA_KEYS` drops: C6's golden equals the enhanced clip's single-clip golden.
 
 No script is committed for this. When a single-clip golden changes (a model update), re-compose
 every multi-clip golden built from it by the same steps.
@@ -706,8 +735,9 @@ are expected; read them, then record that with `--allow-warnings`.
   the CLI now defaults it on too, so the config difference is gone; what remains unmeasured is
   whether a fresh-settings *app* run reproduces the re-derived golden, which no suite can answer
   (see *Data isolation*).
-* The golden holds `record.json` only, so the verdict says nothing about the record's sibling
-  artefacts (`campaign`/`factor`/`skill` json+png, `trainee.jpg`).
+* The golden holds the recognizer's result only, so the verdict says nothing about the record's sibling
+  artefacts (`campaign`/`factor`/`skill` json+png, `trainee.jpg`), nor about the values of the
+  fields in `APP_METADATA_KEYS`.
 * **No web or browser path.** A scenario can only name the Windows app; `scenario_run.py` drives
   `app_drive_run.py` as a subprocess and does not know how to drive any other front end.
 * The scenarios drive capture into an empty store, a capture restarted in the same session, a

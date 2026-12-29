@@ -1,6 +1,6 @@
 // Verifies the async (web / OPFS) per-record archive path used on the main
 // isolate: recognition PNGs are dropped or replaced with JPEGs, the record
-// directory is moved from active/ to archive/, record.json / trainee.jpg survive,
+// directory is moved from active/ to archive/, record.json survives (trainee.jpg only where images are kept),
 // the large prediction.json is always dropped, and the geometry *.json is rescaled
 // to the downscaled JPEG (kept) or dropped (imageless). Mirrors record_archive_test
 // for the sync isolate path, exercising archiveRecordAsync / archiveRecordsAsync
@@ -15,7 +15,9 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:umacapture/src/chara_detail/archive_executor_shared.dart';
+import 'package:umacapture/src/chara_detail/record_archive_state.dart';
 import 'package:umacapture/src/chara_detail/storage.dart';
+import 'package:umacapture/src/chara_detail/value_write_time.dart';
 import 'package:umacapture/src/core/fs/record_directory_transaction.dart';
 import 'package:umacapture/src/core/path_entity.dart';
 
@@ -97,7 +99,7 @@ void main() {
   // at all, so nothing is re-attempted on every later acquisition.
   Future<List<RecordTransactionResult>> unfinishedSlotsFor(String id) async {
     final recoveries = await recoverRecordDirectoryTransactionsUnlocked(
-      DirectoryPath(tempRoot.path),
+      await DirectoryPath(tempRoot.path).open(),
       id,
       beforeCommittedCleanup: (spec) => cleanupCommittedArchiveTransactionUnlocked(spec, failOnError: true),
     );
@@ -112,7 +114,7 @@ void main() {
 
     final ok = await archiveRecordAsync(argsFor('id-jpeg', ArchiveImageOption.resizedJpeg));
 
-    expect(ok, isTrue);
+    expect(ok, isNotNull);
     // Source gone, destination present.
     expect(Directory('${activeDir.path}/id-jpeg').existsSync(), isFalse);
     final dst = DirectoryPath('${archiveDir.path}/id-jpeg');
@@ -139,10 +141,11 @@ void main() {
 
     final ok = await archiveRecordAsync(argsFor('id-none', ArchiveImageOption.none));
 
-    expect(ok, isTrue);
+    expect(ok, isNotNull);
     final dst = DirectoryPath('${archiveDir.path}/id-none');
     expect(File('${dst.path}/record.json').readAsStringSync(), '{"id":"id-none"}');
-    expect(File('${dst.path}/trainee.jpg').existsSync(), isTrue);
+    // The icon is an image too, cut from the factor image.
+    expect(File('${dst.path}/trainee.jpg').existsSync(), isFalse);
     // The overlay data is always dropped.
     expect(File('${dst.path}/prediction.json').existsSync(), isFalse);
     for (final name in ['skill', 'factor', 'campaign']) {
@@ -165,8 +168,23 @@ void main() {
     expect(rating.readAsStringSync(), '{"id-meta":5}');
   });
 
+  test('the transaction carries the archive state and its time with the record', () async {
+    final clock = valueWriteClock;
+    addTearDown(() => valueWriteClock = clock);
+    valueWriteClock = () => 1767225600000;
+    seedRecord('id-state');
+
+    final ok = await archiveRecordAsync(argsFor('id-state', ArchiveImageOption.none));
+
+    expect(ok, isNotNull);
+    expect(await readRecordArchiveState(DirectoryPath('${archiveDir.path}/id-state'), archiveStore: true), (
+      state: RecordArchiveState.none,
+      writtenAt: 1767225600000,
+    ));
+  });
+
   test('returns false when the source directory is missing', () async {
-    expect(await archiveRecordAsync(argsFor('does-not-exist', ArchiveImageOption.none)), isFalse);
+    expect(await archiveRecordAsync(argsFor('does-not-exist', ArchiveImageOption.none)), isNull);
   });
 
   test('returns false and leaves the source intact when the destination already exists', () async {
@@ -177,7 +195,7 @@ void main() {
 
     final ok = await archiveRecordAsync(argsFor('id-dup', ArchiveImageOption.none));
 
-    expect(ok, isFalse);
+    expect(ok, isNull);
     // Source untouched: its PNGs are still present (not stripped) and not moved.
     expect(File('${activeDir.path}/id-dup/skill.png').existsSync(), isTrue);
     expect(File('${activeDir.path}/id-dup/record.json').existsSync(), isTrue);
@@ -196,7 +214,7 @@ void main() {
 
     final results = await archiveRecordsAsync(ArchiveBatchArgs(items));
 
-    expect(results, [true, false, true]);
+    expect([for (final note in results) note != null], [true, false, true]);
     expect(Directory('${archiveDir.path}/id-a').existsSync(), isTrue);
     expect(Directory('${archiveDir.path}/id-c').existsSync(), isTrue);
     expect(Directory('${activeDir.path}/id-a').existsSync(), isFalse);
@@ -220,7 +238,7 @@ void main() {
 
     final ok = await archiveRecordAsync(argsFor('id-bad', ArchiveImageOption.resizedJpeg));
 
-    expect(ok, isTrue);
+    expect(ok, isNotNull);
     final dst = DirectoryPath('${archiveDir.path}/id-bad');
     // The undecodable original is retained; no JPEG was written.
     expect(File('${dst.path}/skill.png').existsSync(), isTrue);
@@ -282,7 +300,7 @@ void main() {
 
     final ok = await archiveRecordAsync(argsFor('id-badjson', ArchiveImageOption.resizedJpeg));
 
-    expect(ok, isTrue);
+    expect(ok, isNotNull);
     final dst = DirectoryPath('${archiveDir.path}/id-badjson');
     // The convertible image is still replaced; only its rescale was skipped.
     expect(File('${dst.path}/skill.jpg').existsSync(), isTrue);

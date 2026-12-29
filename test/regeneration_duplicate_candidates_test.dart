@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:umacapture/src/chara_detail/chara_detail_record.dart';
 import 'package:umacapture/src/chara_detail/enhancement_merge.dart';
 import 'package:umacapture/src/chara_detail/factor_enhancement.dart';
+import 'package:umacapture/src/chara_detail/record_notes.dart';
 import 'package:umacapture/src/chara_detail/spec/base.dart';
 import 'package:umacapture/src/chara_detail/spec/loader.dart';
 import 'package:umacapture/src/chara_detail/storage.dart';
@@ -174,6 +175,14 @@ void main() {
       expectOneIdenticalPair((await load()).read(pendingEnhancementCandidatesProvider));
     });
 
+    test('are offered once per identity when one factor set holds two of them', () async {
+      // All three share every factor; a differs from b and c in its evaluation, so only (b, c) is one uma.
+      writeRecord(info.charaDetailActiveDir, _record('a', _self(2), _olderDate));
+      writeRecord(info.charaDetailActiveDir, _record('b', _self(2), _olderDate, evaluationValue: 1));
+      writeRecord(info.charaDetailActiveDir, _record('c', _self(2), _newerDate, evaluationValue: 1));
+      expectOneIdenticalPair((await load()).read(pendingEnhancementCandidatesProvider), older: 'b', newer: 'c');
+    });
+
     test('are not offered again once dismissed as not the same uma', () async {
       writeRecord(info.charaDetailActiveDir, _record('a', _self(2), _olderDate));
       writeRecord(info.charaDetailActiveDir, _record('b', _self(2), _newerDate));
@@ -292,6 +301,73 @@ void main() {
         reason: 'no survivor was published over the missing directory',
       );
     });
+  });
+
+  // Each identity field on its own keeps two otherwise identical records apart: below the guard, a pair that
+  // differs only there is not the same uma, so it is neither offered nor merged from a candidate kept earlier.
+  group('a pair below the guard that differs in one identity field only', () {
+    CharaDetailRecord rebuilt(
+      CharaDetailRecord r, {
+      Character? trainee,
+      CharacterStatus? status,
+      AptitudeSet? aptitudes,
+      List<Skill>? skills,
+      FactorSet? factors,
+    }) => CharaDetailRecord(
+      r.metadata,
+      trainee ?? r.trainee,
+      r.evaluationValue,
+      status ?? r.status,
+      aptitudes ?? r.aptitudes,
+      skills ?? r.skills,
+      factors ?? r.factors,
+      r.supportCards,
+      r.family,
+      r.fans,
+      r.scenario,
+      r.trainedDate,
+      r.races,
+    );
+
+    final variants = <String, CharaDetailRecord Function(CharaDetailRecord)>{
+      'trainee': (r) => rebuilt(r, trainee: chara(8)),
+      'status': (r) => rebuilt(r, status: const CharacterStatus(1, 0, 0, 0, 0)),
+      'aptitudes': (r) => rebuilt(
+        r,
+        aptitudes: const AptitudeSet(GroundAptitude(1, 0), DistanceAptitude(0, 0, 0, 0), StyleAptitude(0, 0, 0, 0)),
+      ),
+      'skills': (r) => rebuilt(r, skills: const [Skill(id: 1)]),
+      'parent factors': (r) =>
+          rebuilt(r, factors: FactorSet(r.factors.self, const [Factor(1001, 1)], r.factors.parent2)),
+    };
+
+    for (final MapEntry(key: field, value: vary) in variants.entries) {
+      test('is not offered when only the $field differs', () async {
+        writeRecord(info.charaDetailActiveDir, _record('a', _self(2), _olderDate));
+        writeRecord(info.charaDetailActiveDir, vary(_record('b', _self(2), _newerDate)));
+        final container = await loadedMergeContainer(info: info);
+        await container.read(enhancementDismissedPairsProvider.future);
+        expect(container.read(pendingEnhancementCandidatesProvider), isEmpty);
+      });
+
+      test('is refused from a kept candidate once only the $field differs', () async {
+        writeRecord(info.charaDetailActiveDir, _record('a', _self(2), _olderDate));
+        writeRecord(info.charaDetailActiveDir, _record('b', _self(2), _newerDate));
+        final container = await loadedMergeContainer(info: info);
+        final candidate = container.read(pendingEnhancementCandidatesProvider).single;
+
+        writeRecord(info.charaDetailActiveDir, vary(_record('b', _self(2), _newerDate)));
+        container.invalidate(charaDetailRecordStorageLoaderProvider);
+        await container.read(charaDetailRecordStorageLoaderProvider.future);
+
+        final result = await container
+            .read(enhancementMergeProvider)
+            .merge(candidate, effects: mergeEffects(container));
+        expect(result.outcome, EnhancementMergeOutcome.refusedMissing);
+        expect(Directory((info.charaDetailActiveDir / 'a').path).existsSync(), isTrue);
+        expect(Directory((info.charaDetailActiveDir / 'b').path).existsSync(), isTrue);
+      });
+    }
   });
 
   group('without the factor table', () {

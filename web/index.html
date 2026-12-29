@@ -22,11 +22,15 @@
     The Wasm recognition core is built -pthread and therefore requires
     SharedArrayBuffer, which browsers gate behind cross-origin isolation
     (crossOriginIsolated === true, via COOP: same-origin + COEP: require-corp).
+    The deployed site gets those headers from the server: web/_headers is copied
+    into build/web/ and Cloudflare attaches COOP/COEP to every static response,
+    so the page is isolated on the first load and this shim returns before
+    registering anything (it checks window.crossOriginIsolated first).
     Flutter's dev server (flutter run, 3.44.4) cannot inject those headers, so
-    this service-worker shim re-serves every response with them and reloads once
-    into the isolated context. It works uniformly under `flutter run -d chrome`,
-    `flutter run -d web-server`, and any static host, using only cross-engine
-    standards (Service Worker + COOP/COEP) -- no Chrome-only API.
+    there this service-worker shim re-serves every response with them and
+    reloads once into the isolated context. It works under `flutter run -d
+    chrome`, `flutter run -d web-server`, and any static host that sends no
+    headers, using only cross-engine standards (Service Worker + COOP/COEP).
 
     Third-party vendored file (tracked in git):
       coi-serviceworker v0.1.7, MIT (c) Guido Zuidhof and contributors
@@ -40,7 +44,7 @@
 
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="Application for the game Umamusume players.">
+  <meta name="description" content="umacapture は、殿堂入りウマ娘を画像認識でデータ化して管理する非公式のツールです。ゲームクライアントには影響せず、画面から得られる情報だけを使います。">
 
   <!-- iOS meta tags & icons -->
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -52,6 +56,20 @@
   <link rel="icon" type="image/png" href="favicon.png"/>
 
   <title>umacapture</title>
+
+  <!--
+    Link preview card (X, Discord and the like). Title and description repeat the
+    <title> and the meta description of this page. The image URL is absolute because
+    crawlers do not resolve relative ones, and the card is the small square "summary"
+    because the icon is square.
+  -->
+  <meta property="og:title" content="umacapture">
+  <meta property="og:description" content="umacapture は、殿堂入りウマ娘を画像認識でデータ化して管理する非公式のツールです。ゲームクライアントには影響せず、画面から得られる情報だけを使います。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://umacapture.com/">
+  <meta property="og:image" content="https://umacapture.com/icons/Icon-256.png">
+  <meta name="twitter:card" content="summary">
+
   <link rel="manifest" href="manifest.json">
   <script src="splash/splash.js"></script>
   <meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
@@ -74,10 +92,18 @@
     whole file, so a token merely quoted in prose inlines the entire contents
     of flutter.js right here.
 
-    Cross-origin isolation is provided solely by the coi-serviceworker shim
-    loaded in <head>; a second (offline-first) Flutter service worker at scope
-    "/" would fight the shim and cause COI flip-flop.
+    Cross-origin isolation comes from the server's COOP/COEP headers when it
+    sends them, and otherwise from the coi-serviceworker shim loaded in <head>;
+    a second (offline-first) Flutter service worker at scope "/" would fight the
+    shim and cause COI flip-flop.
   -->
   <script src="flutter_bootstrap.js" async></script>
+  <noscript>
+    <h1>umacapture</h1>
+    <p>umacapture は、殿堂入りウマ娘を画像認識でデータ化して管理する非公式のツールです。ゲームクライアントには一切影響せず、画面から得られる情報だけを使っています。画像認識はブラウザの中で行います。</p>
+    <p>Google アカウントでのログインは、レコードの共有と端末間の同期にだけ使います。</p>
+    <p>このページを使うには、JavaScript を有効にしてください。</p>
+    <p><a href="https://umacapture.com/privacy/">プライバシーポリシー</a> · <a href="/terms/">利用規約</a> · <a href="/notice/">試験公開について</a></p>
+  </noscript>
 </body>
 </html>

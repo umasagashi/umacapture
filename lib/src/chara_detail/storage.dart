@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:collection/collection.dart';
 import 'package:dart_mappable/dart_mappable.dart';
@@ -9,9 +10,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '/const.dart';
 import '/src/chara_detail/archive_executor.dart' as archive_executor;
 import '/src/chara_detail/chara_detail_record.dart';
+import '/src/chara_detail/enhancement_merge.dart';
 import '/src/chara_detail/factor_enhancement.dart';
 import '/src/chara_detail/image_converter.dart';
 import '/src/chara_detail/inheritance.dart';
+import '/src/chara_detail/record_archive_state.dart';
+import '/src/chara_detail/record_binding.dart';
+import '/src/chara_detail/record_notes.dart';
+import '/src/chara_detail/record_share.dart' show recordSharesProvider;
+import '/src/chara_detail/record_share_session.dart' show recordShareSessionProvider;
+import '/src/chara_detail/record_sync_edits.dart';
 import '/src/chara_detail/spec/loader.dart';
 import '/src/core/clipboard_alt.dart';
 import '/src/core/fs/record_mutation_lock.dart';
@@ -361,6 +369,20 @@ class CharaDetailRecordRegenerationController extends Notifier<Progress> {
   /// and applied once when it finishes ([_finish]); an announcement that arrives
   /// outside a batch applies it at once, since no batch end will come for it.
   Future<void> updated(String id, {required RecordWriteEffects effects}) async {
+    // On desktop the recognizer leaves its result in the record's directory, and it reaches the record
+    // only when this composes it into `record.json`. On web the result is in the worker's MEMFS, never in
+    // the record's OPFS directory, so it is composed where the worker's files are published instead.
+    if (!kIsWeb) {
+      try {
+        await ref.read(charaDetailRecordStorageLoaderProvider.notifier).composeRegenerated(id);
+      } catch (e, s) {
+        logger.e("Failed to compose the regenerated record $id.", e, s);
+        if (ref.mounted) {
+          fail(id);
+        }
+        return;
+      }
+    }
     PathInfo? pathInfo;
     try {
       final info = await ref.read(pathInfoLoader.future);
@@ -386,16 +408,27 @@ class CharaDetailRecordRegenerationController extends Notifier<Progress> {
     if (!ref.mounted) {
       return;
     }
+    // A re-recognition writes the record's body anew: an edit of what sync carries.
+    ref.read(syncLocalEditsProvider.notifier).edited();
+    // Read before [_count], which can complete the batch: the record that
+    // completes it belongs to it. `isCompleted` is also what [_count] reads to
+    // tell a batch from none.
+    final outsideBatch = state.isCompleted;
     if (pathInfo != null) {
-      // Read before [_count], which can complete the batch: the record that
-      // completes it belongs to it. `isCompleted` is also what [_count] reads to
-      // tell a batch from none.
-      if (state.isCompleted) {
+      if (outsideBatch) {
         effects.totals.apply(TotalsScope.recordRoot(pathInfo));
       } else {
         _pendingTotals.add(effects.totals);
         _pendingTotalsInfo = pathInfo;
       }
+    }
+    // The reload only buffers the record; a batch publishes the buffer in
+    // [_finish]. No batch end will come for an announcement outside one, so it
+    // publishes at once -- otherwise the buffer stays until a restart, and the
+    // merge refuses the store as incomplete all that time.
+    final store = ref.read(charaDetailRecordStorageLoaderProvider.notifier);
+    if (outsideBatch && store.hasPendingRecords) {
+      store.forceRebuild();
     }
     _count(id, failed: false);
   }
@@ -408,8 +441,9 @@ class CharaDetailRecordRegenerationController extends Notifier<Progress> {
   ///
   /// A failure is not announced as a write: no reload runs and no [RecordWriteEffects]
   /// is applied. Native can fail after it has already rewritten some of the record's
-  /// files (`record.json` is written last), and what the app shows of those files
-  /// stays as it was until they are next read.
+  /// files (its result is written last), and what the app shows of those files
+  /// stays as it was until they are next read. [updated] reports here too when the
+  /// result could not be composed into `record.json`.
   void fail(String id) {
     logger.w("Regeneration failed for record $id.");
     _count(id, failed: true);
@@ -604,6 +638,20 @@ extension CharaDetailRecordImageModeExtension on CharaDetailRecordImageMode {
   }
 }
 
+/// The files in a record's directory that a re-recognition reads: `record.json`, each tab's stitched PNG,
+/// and the geometry sidecar the native `Frame::open` reads beside each PNG (the PNG's name with `.json`).
+/// The set is the same on both platforms: Windows's recognizer opens them in place, and the web channel
+/// copies exactly these into the worker before it recognises.
+const List<String> recognitionInputFileNames = [
+  'record.json',
+  'skill.png',
+  'factor.png',
+  'campaign.png',
+  'skill.json',
+  'factor.json',
+  'campaign.json',
+];
+
 /// Which record set the table currently shows.
 enum RecordSource { active, archive }
 
@@ -628,14 +676,61 @@ enum SelectionPurpose {
 
   /// Selecting rows to permanently delete. Available for both sources.
   delete,
+
+  /// Selecting rows to share under the logged-in account. Available for both sources.
+  share,
 }
 
-/// The purpose of the bulk row-selection UI currently engaged, or `null` when no
-/// selection is in progress.
+/// One bulk row selection, from the press that begins it to the [SelectionMode.exit] that ends it.
 ///
-/// Reset to `null` when switching sources so checked rows from the previous
-/// source do not leak across.
-final selectionModeProvider = settableNotifierProvider<SelectionPurpose?>(null);
+/// Compared by identity, never by [purpose]: two selections made one after the other for the same purpose are still
+/// two, and a confirmation opened from one of them asks exactly that — whether the selection its rows were checked in
+/// is still the one in progress. Hence no `const` constructor, which would make two such selections the same object.
+final class Selection {
+  final SelectionPurpose purpose;
+
+  Selection(this.purpose);
+}
+
+/// The bulk row selection in progress, or `null` when there is none.
+///
+/// Ended when switching sources so checked rows from the previous source do not
+/// leak across, and when what the share column is derived from changes — the
+/// logged-in sharing account or the share notes (see [SelectionMode.build]).
+final selectionModeProvider = NotifierProvider<SelectionMode, Selection?>(SelectionMode.new);
+
+/// The notifier behind [selectionModeProvider]; [exit] is the one way a selection ends.
+class SelectionMode extends Notifier<Selection?> {
+  @override
+  Selection? build() {
+    // A selection belongs to the state the share column is derived from when it began: the logged-in account and
+    // the share notes. While selecting, the grid is a snapshot that follows neither (currentGridProvider), so after a
+    // login, a logout, a lost session, or a note the account's list confirmed, dropped or unshared, the share column
+    // would keep its old values and its filter its old rows, and a confirm would delete or export rows picked under
+    // a state that no longer holds. Ending the selection makes the grid live again, and the user selects anew.
+    // Whether the table shows a share column does not matter: a share selection is made under both just the same.
+    //
+    // Any new map of notes ends it, including one that holds the same notes: no writer puts an unchanged note while
+    // a selection is in progress (a share that does ends the selection before it sends), and should one come to,
+    // ending a selection costs the user a reselection and loses nothing.
+    ref.listen(recordShareSessionProvider.select((session) => session?.accountId), (_, _) => exit());
+    ref.listen(recordSharesProvider, (_, _) => exit());
+    return null;
+  }
+
+  /// Begins a new selection for [purpose].
+  void set(SelectionPurpose purpose) => state = Selection(purpose);
+
+  /// Leaves bulk-selection mode: drops the purpose and clears the checked ids.
+  ///
+  /// The two providers are semantically coupled (a non-null purpose without a
+  /// checked set, or vice versa, is meaningless), so every exit path resets both
+  /// through here rather than repeating the pair.
+  void exit() {
+    state = null;
+    ref.read(selectedRecordIdsProvider.notifier).set(<String>{});
+  }
+}
 
 /// Ids of the rows checked for the current bulk selection, kept in sync from the
 /// grid's `onRowChecked` callback. Cleared when leaving selection mode or
@@ -653,6 +748,41 @@ final pinnedRecordIdsProvider = settableNotifierProvider<Set<String>>(<String>{}
 DirectoryPath recordDirOfId(PathInfo pathInfo, RecordSource source, String id) {
   final root = source == RecordSource.active ? pathInfo.charaDetailActiveDir : pathInfo.charaDetailArchiveDir;
   return root / id;
+}
+
+/// Everything that has to be re-read once records were published into the tree past the stores: by a zip import, or
+/// by a sync round putting its result in place.
+///
+/// **One function rather than the three calls it makes, and one for both writers**, so the whole of what such a
+/// publication changes is stated once and not spread across each writer's completion: both write records into the
+/// tree exactly as a capture does, and the two consequences of that — the stores no longer hold the right list, and
+/// the storage view no longer holds the right size — belong to the same fact.
+///
+/// The stores are rescanned rather than patched: a publication writes into the store of each record's archive state
+/// and takes the record out of the other, so both are re-listed. [effects] is handed the record root for the totals,
+/// which is what makes a size shown on an open storage tab follow a publication that finishes behind it, and the
+/// directories of [writtenIds] for the pictures: a publication goes over a record id that is already stored, under the
+/// same path, so a picture of that record decoded before it would otherwise go on being shown. [writtenIds] are the ids
+/// the publications committed and nothing else -- a record the store refused left its directory as it was.
+void applyRecordsPublished(
+  RefBase ref,
+  PathInfo pathInfo, {
+  required Iterable<String> writtenIds,
+  required RecordWriteEffects effects,
+}) {
+  ref.invalidate(charaDetailRecordStorageLoaderProvider);
+  ref.invalidate(charaDetailArchiveStorageLoaderProvider);
+  effects.images.apply(
+    RecordImageScope(
+      info: pathInfo,
+      // Both stores: a publication lands a record in the store of its archive state, and takes it out of the other.
+      changed: [
+        for (final id in writtenIds)
+          for (final source in [RecordSource.active, RecordSource.archive]) recordDirOfId(pathInfo, source, id).path,
+      ],
+    ),
+  );
+  effects.totals.apply(TotalsScope.recordRoot(pathInfo));
 }
 
 /// What a delete of [recordIds] from [source] holds in the long-read registry:
@@ -858,10 +988,14 @@ String? discardableArrivalIdIn(Iterable<CharaDetailRecord> existing, CharaDetail
     _holdsRecordId(existing, record.id) ? null : record.id;
 
 final class RecordDeleteResult {
-  const RecordDeleteResult({required this.succeeded, required this.failed});
+  const RecordDeleteResult({required this.succeeded, required this.failed, this.left = const {}});
 
   final Set<String> succeeded;
   final Set<String> failed;
+
+  /// The ids the delete's condition left in place: neither erased nor failed (see
+  /// [CharaDetailRecordMutator.deleteAllAsync]).
+  final Set<String> left;
 
   bool get isSuccess => failed.isEmpty;
 }
@@ -920,22 +1054,32 @@ abstract interface class CharaDetailRecordMutator {
   /// record root.
   ///
   /// Claimed as one delete over every id in [ids], and refused and released as [deleteAsync] is.
-  Future<RecordDeleteResult> deleteAllAsync(Iterable<String> ids, {required RecordWriteEffects effects});
+  ///
+  /// Where [onlyIf] is given, it is asked of each id under that record's lock, before its directory is erased; an id
+  /// it answers false for is left as it is, in [RecordDeleteResult.left], and raises no error.
+  Future<RecordDeleteResult> deleteAllAsync(
+    Iterable<String> ids, {
+    required RecordWriteEffects effects,
+    Future<bool> Function(String id)? onlyIf,
+  });
 }
 
-/// Hands [effects] what a finished delete in the store rooted at [store] erased, and returns [result].
+/// Hands [effects] what a finished delete in the store rooted at [store] erased, removes what the erased records
+/// carried outside their directories ([forgetDeletedRecords]), and returns [result].
 ///
 /// The scope is the directories of [RecordDeleteResult.succeeded] only: a failed id's directory can
 /// still be on disk with the pictures it had, so dropping its cached reads would throw away pixels
-/// that are still correct.
-RecordDeleteResult _declareDeleted(
+/// that are still correct, and the record it still is keeps its ratings, memos and dismissals.
+Future<RecordDeleteResult> _declareDeleted(
   RecordDeleteResult result, {
+  required RefBase ref,
   required PathInfo info,
   required DirectoryPath store,
   required RecordWriteEffects effects,
-}) {
+}) async {
   effects.images.apply(RecordImageScope(info: info, changed: [for (final id in result.succeeded) (store / id).path]));
   effects.totals.apply(TotalsScope.recordRoot(info));
+  await forgetDeletedRecords(ref, info, result.succeeded);
   return result;
 }
 
@@ -985,7 +1129,18 @@ abstract interface class CharaDetailRecordMergeSurface {
   /// knowing which store the survivor came from — which is the question the
   /// merge is answering, not one it can ask. A store that has never loaded
   /// ignores it: its next build reads the record.json the merge already wrote.
-  void adoptRecordInMemory(CharaDetailRecord record);
+  ///
+  /// [notes] replaces what the store holds beside the record ([notesOf]); without it the store keeps what it holds
+  /// for an id it already serves, and a record new to it holds [RecordNotes.none].
+  void adoptRecordInMemory(CharaDetailRecord record, {RecordNotes? notes});
+
+  /// What this store holds beside the record [id]'s `record.json` — read with the record, and replaced by every
+  /// write of this app to those files — or null where it serves no record [id].
+  RecordNotes? notesOf(String id);
+
+  /// Every record of [recordsInMemory], in its order, with what [notesOf] answers of it, read in one pass over the
+  /// records rather than a search of them per record.
+  Iterable<({CharaDetailRecord record, RecordNotes? notes})> get recordsWithNotesInMemory;
 
   /// Drops [id] from this store's published list, and changes nothing on disk.
   ///
@@ -1007,6 +1162,12 @@ const _stableRecordSetMaxAttempts = 8;
 /// different reason (see `storage_action_blocker.dart`).
 const _importMergeDeclaration = LongReadDeclaration.none(
   reason: 'one record read plus the inheritance merge its plan names; shorter than a claim is worth',
+);
+
+/// What composing one re-recognized record announces: nothing, because the
+/// regeneration batch it belongs to holds its claim over the record directories.
+const _regenerationComposeDeclaration = LongReadDeclaration.none(
+  reason: "one recognized.json composed into one record.json, inside the regeneration batch's own claim",
 );
 
 /// What a record delete's acquisition announces: nothing, because the delete
@@ -1153,6 +1314,8 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
     final pathInfo = await ref.watch(pathInfoLoader.future);
     _pathInfo = pathInfo;
     rootDirectory = pathInfo.charaDetailActiveDir;
+    // A buffer belongs to the records the last build read; this build reads them again.
+    _pendingRecords = null;
     // Kick off the archive build so capture-time dedup and inheritance
     // resolution can consider archived records; its bulk scan waits for this
     // store's load (see [CharaDetailArchiveStorage.build]) so the two isolate
@@ -1169,6 +1332,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
       // store that could not be listed must not publish an empty list.
       final (:results, :unavailable) = await _scanOrReportOutage(ref, () => scanRecords(rootDirectory));
       records.addAll(results.whereType<RecordLoaded>().map((e) => e.record));
+      _notes = {for (final loaded in results.whereType<RecordLoaded>()) loaded.record.id: loaded.notes};
       _surfaceQuarantines(ref, results.whereType<RecordQuarantined>().toList());
       _unavailableRecordIds = Set.unmodifiable(unavailable.keys);
       _surfaceUnavailableRecords(ref, unavailable);
@@ -1204,7 +1368,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
       });
       _scheduleRetainedCaptureDrain();
     }
-    _checkRecordVersion(records);
+    _checkRecordVersion(records, automatic: true);
     return records;
   }
 
@@ -1256,6 +1420,12 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   // publishes it. Kept separate so we never mutate the list held by the live
   // AsyncData (which would defeat riverpod's identity-based change detection).
   List<CharaDetailRecord>? _pendingRecords;
+
+  /// What each record this store serves holds beside its `record.json`, by id ([notesOf]).
+  Map<String, RecordNotes> _notes = {};
+
+  @override
+  RecordNotes? notesOf(String id) => getBy(id: id) == null ? null : _notes[id];
 
   /// Ids the last scan could not open at all (see [RecordScanResult]).
   ///
@@ -1349,8 +1519,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
     if (activeRecords == null) {
       return false;
     }
-    final archiveRecords =
-        ref.read(charaDetailArchiveStorageLoaderProvider).asData?.value ?? const <CharaDetailRecord>[];
+    final archiveRecords = _archivedRecords() ?? const <CharaDetailRecord>[];
     final existing = [...activeRecords, ...archiveRecords];
     final duplicated = existing.firstWhereOrNull(
       (record) => record.matchesFactorProbe(probeSelf, belowThreshold: belowThreshold),
@@ -1384,10 +1553,15 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   ///
   /// Public so the import path weighs its records against the same set the capture
   /// path does, with the versions an import has just written laid over it.
-  List<CharaDetailRecord> existingRecords() => [
-    ..._records,
-    ...?ref.read(charaDetailArchiveStorageLoaderProvider).asData?.value,
-  ];
+  List<CharaDetailRecord> existingRecords() => [..._records, ...?_archivedRecords()];
+
+  /// The archived records as the archive store serves them, or null while it has not loaded.
+  ///
+  /// Read from the store and not from its published state, for the reason [_records] reads this store's buffer: a
+  /// record the archive holds unpublished ([CharaDetailArchiveStorage.hasPendingRecords] — a binding a sync round has
+  /// placed) is the one on disk, and inheritance writes the records it reads back whole, so reading the published one
+  /// would write the binding off again.
+  List<CharaDetailRecord>? _archivedRecords() => ref.read(charaDetailArchiveStorageLoaderProvider.notifier)._records;
 
   /// Computes the side-effect-free plan for adding [record]: duplicate check,
   /// inheritance resolution, the active-vs-archive split of the changed records,
@@ -1399,8 +1573,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   _AdditionPlan _resolveAddition(CharaDetailRecord record) {
     final activeRecords = _records;
     final existing = existingRecords();
-    final archiveRecords =
-        ref.read(charaDetailArchiveStorageLoaderProvider).asData?.value ?? const <CharaDetailRecord>[];
+    final archiveRecords = _archivedRecords() ?? const <CharaDetailRecord>[];
     final duplicatedId = duplicateCharaIdIn(existing, record);
     if (duplicatedId != null) {
       return _AdditionPlan.duplicate(duplicatedId, discardableArrivalId: discardableArrivalIdIn(existing, record));
@@ -1479,7 +1652,9 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   /// attempt the record belongs to; see [_reportRejectedDuplicate]).
   ///
   /// Defaulted to true, so every caller that does not know about imports keeps a live capture's cue.
-  void add(CharaDetailRecord record, {bool notifyDuplicate = true}) {
+  ///
+  /// [notes] is what the record's directory holds beside its `record.json`, read with it.
+  void add(CharaDetailRecord record, {required RecordNotes notes, bool notifyDuplicate = true}) {
     final plan = _resolveAddition(record);
     if (plan.duplicatedId != null) {
       // A directory named by an id the store already holds is that stored
@@ -1501,6 +1676,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
     // Publishing the new list and clearing the buffer keeps the next replaceBy
     // re-snapshotting cleanly.
     _pendingRecords = null;
+    _notes[record.id] = notes;
     state = AsyncData(plan.newState);
 
     _surfaceInheritance(plan.resolution!);
@@ -1548,7 +1724,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
       switch (result) {
         case RecordQuarantined():
           _surfaceQuarantines(ref, [result]);
-        case RecordLoaded(:final record):
+        case RecordLoaded(:final record, :final notes):
           await _runForStableRecordSet<void>(
             recoveryGate: recordRecoveryGate,
             storageRoot: storageRoot,
@@ -1568,7 +1744,10 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
                 logger.w("Imported record $id disappeared before it could be merged.");
                 return;
               }
-              await _addAsync(record, notifyDuplicate: notifyDuplicate);
+              await _addAsync(record, notes: notes, notifyDuplicate: notifyDuplicate);
+              // A capture's or a video import's record is an edit of what sync carries; a round of sync puts the
+              // records it takes in through its own place, not here.
+              if (ref.mounted) ref.read(syncLocalEditsProvider.notifier).edited();
             },
           );
       }
@@ -1612,10 +1791,86 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
     };
   }
 
+  /// Re-derives the links and the relation bonus that the records [ids] reach, once a zip import
+  /// has written them and both stores have been re-listed.
+  ///
+  /// The relation bonus is a value only this device holds, derived from the lineage it has stored,
+  /// so a zip does not carry it and the import keeps the device's value or leaves none. What the
+  /// import changes is the input of that derivation, as a capture does; so each imported record
+  /// goes through the capture's resolver entry ([InheritanceResolver.resolveForNewRecord]) against
+  /// every other stored record, under the capture's lock discipline: [_runForStableRecordSet] over
+  /// the ids the resolution writes, with the declaration an arrival carries. Its records that link
+  /// to it — children and grandchildren — are recomputed by the same pass.
+  ///
+  /// An id neither store holds (refused, quarantined, or written over by something since) is
+  /// skipped.
+  Future<void> resolveImportedInheritance(Iterable<String> ids) async {
+    for (final id in ids) {
+      if (_storedRecord(id) == null) continue;
+      await _runForStableRecordSet<void>(
+        recoveryGate: recordRecoveryGate,
+        storageRoot: rootDirectory.parent.parent,
+        initialIds: _arrivalMutationIds(id),
+        currentIds: () => _arrivalMutationIds(id),
+        declaration: _importMergeDeclaration,
+        action: () async {
+          final record = _storedRecord(id);
+          if (record == null) return;
+          final resolution = _resolveArrival(record);
+          if (resolution.changed.isEmpty) {
+            _surfaceInheritance(resolution);
+            return;
+          }
+          final archiveRecords = _archivedRecords() ?? const <CharaDetailRecord>[];
+          final archiveIds = {for (final e in archiveRecords) e.id};
+          final archiveStore = ref.read(charaDetailArchiveStorageLoaderProvider.notifier);
+          final archiveUpdates = <CharaDetailRecord>[];
+          final activeUpdates = <CharaDetailRecord>[];
+          for (final updated in resolution.changed) {
+            (archiveIds.contains(updated.id) ? archiveUpdates : activeUpdates).add(updated);
+          }
+          for (final updated in activeUpdates) {
+            await _persistAsync(updated);
+          }
+          await archiveStore._applyInheritanceUpdatesAsyncUnlocked(archiveUpdates);
+
+          archiveStore._swapInMemory(archiveUpdates);
+          for (final updated in activeUpdates) {
+            replaceBy(updated, id: updated.id);
+          }
+          forceRebuild();
+          _surfaceInheritance(resolution);
+        },
+      );
+    }
+  }
+
+  CharaDetailRecord? _storedRecord(String id) => existingRecords().firstWhereOrNull((e) => e.id == id);
+
+  /// The capture's resolver entry for a record that is already stored: the record is weighed against
+  /// every *other* stored record, as [InheritanceResolver.resolveForNewRecord] requires.
+  InheritanceResolution _resolveArrival(CharaDetailRecord record) => InheritanceResolver.resolveForNewRecord(
+    record,
+    [
+      for (final e in existingRecords())
+        if (e.id != record.id) e,
+    ],
+    g1RaceSids: _g1RaceSids(),
+    classifier: _factorClassifier(),
+  );
+
+  /// [_additionMutationIds]' counterpart for [resolveImportedInheritance]: the imported record and
+  /// every record its resolution rewrites, in either store.
+  Set<String> _arrivalMutationIds(String id) {
+    final record = _storedRecord(id);
+    if (record == null) return {id};
+    return {id, for (final updated in _resolveArrival(record).changed) updated.id};
+  }
+
   /// Executes a resolved web import while [_additionMutationIds]' locks are held.
   /// Do not call a public archive mutation from here: it would try to acquire a
   /// nested lock for records already held by this scope.
-  Future<void> _addAsync(CharaDetailRecord record, {bool notifyDuplicate = true}) async {
+  Future<void> _addAsync(CharaDetailRecord record, {required RecordNotes notes, bool notifyDuplicate = true}) async {
     final plan = _resolveAddition(record);
     if (plan.duplicatedId != null) {
       // See [add]: a stored id's directory is never this arrival's to discard.
@@ -1638,6 +1893,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
     _updateRecordInfo(plan.resolvedRecord!);
 
     _pendingRecords = null;
+    _notes[record.id] = notes;
     state = AsyncData(plan.newState);
 
     _surfaceInheritance(plan.resolution!);
@@ -1753,7 +2009,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   /// active->archive pair to zero and rewrite those bonuses downward.
   Future<void> _resolveAllInheritanceAsync() async {
     Set<String>? currentRecordIds() {
-      final archiveRecords = ref.read(charaDetailArchiveStorageLoaderProvider).asData?.value;
+      final archiveRecords = _archivedRecords();
       if (archiveRecords == null) return null;
       return {..._records.map((record) => record.id), ...archiveRecords.map((record) => record.id)};
     }
@@ -1804,7 +2060,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
               declaration: _declaredByTheResolutionFrame,
               action: () async {
                 final activeRecords = _records;
-                final archiveRecords = ref.read(charaDetailArchiveStorageLoaderProvider).asData?.value;
+                final archiveRecords = _archivedRecords();
                 if (archiveRecords == null) {
                   throw StateError('Archive storage became unavailable during inheritance resolution.');
                 }
@@ -1906,6 +2162,10 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   List<CharaDetailRecord> get recordsInMemory => _records;
 
   @override
+  Iterable<({CharaDetailRecord record, RecordNotes? notes})> get recordsWithNotesInMemory =>
+      _records.map((record) => (record: record, notes: _notes[record.id]));
+
+  @override
   Future<void> persistRecordsUnlocked(List<CharaDetailRecord> records) async {
     for (final record in records) {
       await _persistAsync(record);
@@ -1923,10 +2183,19 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   /// replaces that record's files in place (see [duplicateCharaIdIn]), so the pictures cached by its
   /// paths are as stale as the storage view's totals.
   void addFromFile(String id, {bool notifyDuplicate = true, required RecordWriteEffects effects}) {
+    // The recognizer's result becomes this record's `record.json` here, before it is read. A result that
+    // cannot be composed stays in place with the id unacknowledged, so the next build's scan composes it;
+    // read as it stands, it would be a record without its `record.json`, and quarantined.
+    try {
+      CharaDetailRecord.composeRecognizedSyncUnlocked(rootDirectory / id);
+    } catch (error, stackTrace) {
+      logger.e("Failed to compose the captured record $id; it is left for the next scan.", error, stackTrace);
+      return;
+    }
     final result = CharaDetailRecord.load(rootDirectory / id);
     switch (result) {
-      case RecordLoaded(:final record):
-        add(record, notifyDuplicate: notifyDuplicate);
+      case RecordLoaded(:final record, :final notes):
+        add(record, notes: notes, notifyDuplicate: notifyDuplicate);
       case RecordQuarantined():
         _surfaceQuarantines(ref, [result]);
     }
@@ -1965,7 +2234,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   }
 
   @override
-  void adoptRecordInMemory(CharaDetailRecord record) {
+  void adoptRecordInMemory(CharaDetailRecord record, {RecordNotes? notes}) {
     final current = state.asData?.value;
     if (current == null) {
       return;
@@ -1974,8 +2243,10 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
     final index = records.indexWhere((e) => e.id == record.id);
     if (index == -1) {
       records.add(record);
+      _notes[record.id] = notes ?? RecordNotes.none;
     } else {
       records[index] = record;
+      if (notes != null) _notes[record.id] = notes;
     }
     forceRebuild();
   }
@@ -2011,25 +2282,62 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
 
   List<CharaDetailRecord> get records => _records;
 
-  Future<void> checkRecordVersion({bool includeCurrentVersion = false}) {
-    return _checkRecordVersion(_records, includeCurrentVersion: includeCurrentVersion);
+  /// Hands the records the module would recognise differently to a re-recognition batch.
+  ///
+  /// [automatic] says nobody asked for this batch (a store build, a module update). An automatic batch
+  /// leaves out a record whose recognition input ([recognitionInputFileNames]) is not all on this device,
+  /// such as one imported without its images: it cannot be re-recognised, and sending it would fail it again and warn on every build. A
+  /// batch the user asked for sends it anyway, so the failure answers that request.
+  Future<void> checkRecordVersion({bool includeCurrentVersion = false, required bool automatic}) {
+    return _checkRecordVersion(_records, includeCurrentVersion: includeCurrentVersion, automatic: automatic);
   }
 
   // Takes the loaded records explicitly because build() calls this before the
   // notifier's state has been published.
-  Future<void> _checkRecordVersion(List<CharaDetailRecord> records, {bool includeCurrentVersion = false}) async {
+  Future<void> _checkRecordVersion(
+    List<CharaDetailRecord> records, {
+    bool includeCurrentVersion = false,
+    required bool automatic,
+  }) async {
     final moduleVersion = await ref.read(moduleVersionLoader.future);
     if (moduleVersion == null) {
       return Future.value();
     }
-    final obsoletedRecords = records.where((r) {
-      return r.isObsoleted(moduleVersion, includeCurrentVersion) && r.isSupported(moduleVersion);
-    }).toList();
+    final obsoletedRecords = [
+      for (final r in records)
+        if (r.isObsoleted(moduleVersion, includeCurrentVersion) &&
+            r.isSupported(moduleVersion) &&
+            (!automatic || await _hasRecognitionInput(r)))
+          r,
+    ];
     if (obsoletedRecords.isEmpty) {
       return Future.value();
     }
     ref.read(charaDetailRecordRegenerationControllerProvider.notifier).start(obsoletedRecords);
   }
+
+  /// Whether every file a re-recognition reads for [record] ([recognitionInputFileNames]) is in its directory.
+  Future<bool> _hasRecognitionInput(CharaDetailRecord record) async {
+    final directory = recordPathOf(record);
+    for (final name in recognitionInputFileNames) {
+      if (!await directory.filePath(name).exists()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Composes the result a desktop re-recognition of [id] left in its directory into its `record.json`
+  /// ([CharaDetailRecord.composeRecognizedSyncUnlocked]), under the record's lock.
+  ///
+  /// The lock is what excludes a delete, an archive move or a merge rewriting the same `record.json`.
+  /// Throws when the result could not be composed; the stored record is then as it was.
+  Future<void> composeRegenerated(String id) => recordRecoveryGate.runForRecord(
+    rootDirectory.parent.parent,
+    id,
+    () async => CharaDetailRecord.composeRecognizedSyncUnlocked(rootDirectory / id),
+    declaration: _regenerationComposeDeclaration,
+  );
 
   Future<void> reload(String id) async {
     // The conditionally selected loader keeps the native isolate and web async
@@ -2047,8 +2355,9 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
       return;
     }
     switch (result) {
-      case RecordLoaded(:final record):
+      case RecordLoaded(:final record, :final notes):
         replaceBy(record, id: id);
+        if (getBy(id: id) != null) _notes[id] = notes;
       case RecordQuarantined(:final destination):
         if (destination != null) {
           removeRecords([id]);
@@ -2069,7 +2378,7 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
           () => deleteAllUnlocked({id}),
           declaration: _declaredByTheDeleteClaim,
         );
-        return _declareDeleted(result, info: _pathInfo, store: rootDirectory, effects: effects);
+        return _declareDeleted(result, ref: ref.base, info: _pathInfo, store: rootDirectory, effects: effects);
       },
     );
   }
@@ -2089,17 +2398,28 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   ///
   /// The map's values are unused: a delete's whole per-record payload is the id.
   @override
-  Future<RecordDeleteResult> deleteAllAsync(Iterable<String> ids, {required RecordWriteEffects effects}) async {
+  Future<RecordDeleteResult> deleteAllAsync(
+    Iterable<String> ids, {
+    required RecordWriteEffects effects,
+    Future<bool> Function(String id)? onlyIf,
+  }) async {
     return holdForDelete(
       ref.read(longReadRegistryProvider.notifier),
       paths: recordDeleteLongReadPaths(pathInfo: _pathInfo, source: RecordSource.active, recordIds: ids),
       action: (_) async {
         final succeeded = <String>{};
         final failed = <String>{};
+        final left = <String>{};
         await recordRecoveryGate.runPerRecord(
           rootDirectory.parent.parent,
           {for (final id in ids) id: null},
-          (id, _) async => (await _deleteOneUnlocked(id) ? succeeded : failed).add(id),
+          (id, _) async {
+            if (onlyIf != null && !await onlyIf(id)) {
+              left.add(id);
+            } else {
+              (await _deleteOneUnlocked(id) ? succeeded : failed).add(id);
+            }
+          },
           declaration: _declaredByTheDeleteClaim,
           onNotReady: (id, error, stackTrace) {
             failed.add(id);
@@ -2107,7 +2427,8 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
           },
         );
         return _declareDeleted(
-          _reportDeleted(succeeded: succeeded, failed: failed),
+          _reportDeleted(succeeded: succeeded, failed: failed, left: left),
+          ref: ref.base,
           info: _pathInfo,
           store: rootDirectory,
           effects: effects,
@@ -2164,12 +2485,20 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
 
   /// Publishes the surviving list once, raises the error toast if anything was
   /// left behind, and turns the two sets into the caller's result.
-  RecordDeleteResult _reportDeleted({required Set<String> succeeded, required Set<String> failed}) {
+  RecordDeleteResult _reportDeleted({
+    required Set<String> succeeded,
+    required Set<String> failed,
+    Set<String> left = const {},
+  }) {
     if (succeeded.isNotEmpty) removeRecords(succeeded);
     if (failed.isNotEmpty) {
       Toaster.show(ToastData.error(description: "app.file_deletion_error".tr()));
     }
-    return RecordDeleteResult(succeeded: Set.unmodifiable(succeeded), failed: Set.unmodifiable(failed));
+    return RecordDeleteResult(
+      succeeded: Set.unmodifiable(succeeded),
+      failed: Set.unmodifiable(failed),
+      left: Set.unmodifiable(left),
+    );
   }
 
   /// Drops [ids] from the in-memory record set and republishes once.
@@ -2178,9 +2507,32 @@ class CharaDetailRecordStorage extends AsyncNotifier<List<CharaDetailRecord>>
   /// (after moving directories out of `active/`). It stages the filtered list in
   /// the buffer and lets [forceRebuild] publish it a single time (rebuilding the
   /// card map), instead of emitting state per id.
+  /// Takes each of [records] as its `record.json` now stands, for a record this store serves whose binding it does
+  /// not hold yet ([placeRecordBindingsUnlocked]), and publishes once; where not [publish], into the buffer alone,
+  /// which reads see at once and [publishPendingRecords] publishes. A store that has not loaded holds nothing to
+  /// update: its build reads the files.
+  void _takePlacedBindings(List<CharaDetailRecord> records, {required bool publish}) {
+    if (state.asData == null) return;
+    final changed = [
+      for (final record in records)
+        if (getBy(id: record.id) case final held? when held.metadata.binding != record.metadata.binding) record,
+    ];
+    if (changed.isEmpty) return;
+    for (final record in changed) {
+      replaceBy(record, id: record.id);
+    }
+    if (publish) forceRebuild();
+  }
+
+  /// Publishes the buffer ([forceRebuild]) where this store holds one ([hasPendingRecords]); nothing else.
+  void publishPendingRecords() {
+    if (hasPendingRecords) forceRebuild();
+  }
+
   void removeRecords(Iterable<String> ids) {
     final idSet = ids.toSet();
     _pendingRecords = _records.where((e) => !idSet.contains(e.id)).toList();
+    _notes.removeWhere((id, _) => idSet.contains(id));
     forceRebuild();
   }
 
@@ -2365,6 +2717,49 @@ final charaDetailRecordStorageProvider = Provider<List<CharaDetailRecord>>((ref)
   return ref.watch(charaDetailRecordStorageLoaderProvider).requireValue;
 });
 
+/// Places the binding on the record in each of [directories] whose `record.json` carries none
+/// ([placeRecordBindingUnlocked]), and puts each record that placing changed into the store that serves it, so the
+/// stores hold what the `record.json` files now hold: a record whose binding could not be written stays in its store
+/// without one, as its file is. Answers each record's `record.json` bytes, with its binding, by the path of its
+/// directory, whether or not it could be written; a directory holding no record that can be read is left out.
+///
+/// The one way a caller on the main isolate places a binding: the zip exports and the storage view's image delete. The
+/// archive is the exception, for a platform reason: on desktop it places in the worker isolate the batch runs in
+/// (`archive_executor_io.dart`), which has no stores, so both of its legs place with the primitive and hand the bytes
+/// back to [CharaArchiveController], which puts the moved record into the archive store. A store that has not been
+/// built is left alone: its build reads the files written here.
+///
+/// The caller holds each directory's record lock or the store's root scope.
+///
+/// Where not [publish], each store takes the records into what it serves, which its reads see at once, without
+/// publishing them: for a caller that places one record at a time, each under its own lock, and publishes what it
+/// placed once at the end (`publishPendingRecords` of each store), so that what is worked out of every record a
+/// store serves is worked out again once, not once a record.
+Future<Map<String, Uint8List>> placeRecordBindingsUnlocked(
+  RefBase ref,
+  Iterable<DirectoryPath> directories, {
+  bool publish = true,
+}) async {
+  final placed = <String, Uint8List>{};
+  final active = <CharaDetailRecord>[];
+  final archived = <CharaDetailRecord>[];
+  for (final directory in directories) {
+    final placedJson = await placeRecordBindingUnlocked(directory);
+    if (placedJson == null) continue;
+    final (:bytes, :stored) = placedJson;
+    placed[directory.path] = bytes;
+    if (!stored) continue;
+    (isInArchiveStore(directory) ? archived : active).add(CharaDetailRecord.fromRecordJson(utf8.decode(bytes)));
+  }
+  if (ref.exists(charaDetailRecordStorageLoaderProvider)) {
+    ref.read(charaDetailRecordStorageLoaderProvider.notifier)._takePlacedBindings(active, publish: publish);
+  }
+  if (ref.exists(charaDetailArchiveStorageLoaderProvider)) {
+    ref.read(charaDetailArchiveStorageLoaderProvider.notifier)._takePlacedBindings(archived, publish: publish);
+  }
+  return placed;
+}
+
 /// Storage for the archived records under `chara_detail/archive/`.
 ///
 /// Deliberately minimal: unlike [CharaDetailRecordStorage] it registers no
@@ -2393,6 +2788,8 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
     final pathInfo = await ref.watch(pathInfoLoader.future);
     _pathInfo = pathInfo;
     rootDirectory = pathInfo.charaDetailArchiveDir;
+    // A list held unpublished belongs to the records the last build read; this build reads them again.
+    _pendingRecords = null;
     // Sequence the bulk scan after the active store's, so the two scans do not
     // fan out worker isolates at the same time (each spawns up to
     // [_recordLoadWorkerCount]). Guarantees the order regardless of which
@@ -2414,8 +2811,15 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
     // remembered the same way.
     _unavailableRecordIds = Set.unmodifiable(unavailable.keys);
     _surfaceUnavailableRecords(ref, unavailable);
+    _notes = {for (final loaded in results.whereType<RecordLoaded>()) loaded.record.id: loaded.notes};
     return results.whereType<RecordLoaded>().map((e) => e.record).toList();
   }
+
+  /// What each archived record this store serves holds beside its `record.json`, by id ([notesOf]).
+  Map<String, RecordNotes> _notes = {};
+
+  @override
+  RecordNotes? notesOf(String id) => getBy(id: id) == null ? null : _notes[id];
 
   /// Ids the last archive scan could not open. See
   /// [CharaDetailRecordStorage._unavailableRecordIds].
@@ -2436,7 +2840,27 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
 
   @override
   CharaDetailRecord? getBy({required String id}) {
-    return state.asData?.value.firstWhereOrNull((e) => e.id == id);
+    return _records?.firstWhereOrNull((e) => e.id == id);
+  }
+
+  // Holds the records taken in without publishing ([placeRecordBindingsUnlocked] with `publish: false`), as the
+  // active store's buffer does ([CharaDetailRecordStorage._pendingRecords]): while non-null, reads see it instead of
+  // the published state, and every publish of this store starts from it and clears it.
+  List<CharaDetailRecord>? _pendingRecords;
+
+  List<CharaDetailRecord>? get _records => _pendingRecords ?? state.asData?.value;
+
+  /// See [CharaDetailRecordStorage.hasPendingRecords].
+  bool get hasPendingRecords => _pendingRecords != null;
+
+  /// See [CharaDetailRecordStorage.publishPendingRecords].
+  void publishPendingRecords() {
+    if (_pendingRecords case final records?) _publish(records);
+  }
+
+  void _publish(List<CharaDetailRecord> records) {
+    _pendingRecords = null;
+    state = AsyncData(records);
   }
 
   /// Writes [record] back to its archived `record.json` via [_persistRecordJson].
@@ -2446,7 +2870,11 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
   Future<void> _persistAsync(CharaDetailRecord record) => _persistRecordJsonAsync(recordPathOf(record), record);
 
   @override
-  List<CharaDetailRecord> get recordsInMemory => state.asData?.value ?? const [];
+  List<CharaDetailRecord> get recordsInMemory => _records ?? const [];
+
+  @override
+  Iterable<({CharaDetailRecord record, RecordNotes? notes})> get recordsWithNotesInMemory =>
+      recordsInMemory.map((record) => (record: record, notes: _notes[record.id]));
 
   @override
   Future<void> persistRecordsUnlocked(List<CharaDetailRecord> records) =>
@@ -2486,53 +2914,73 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
   }
 
   @override
-  void adoptRecordInMemory(CharaDetailRecord record) {
-    final current = state.asData?.value;
+  void adoptRecordInMemory(CharaDetailRecord record, {RecordNotes? notes}) {
+    final current = _records;
     if (current == null) {
       return;
     }
     if (current.any((e) => e.id == record.id)) {
+      if (notes != null) _notes[record.id] = notes;
       _swapInMemory([record]);
     } else {
-      insert([record]);
+      insert([(record: record, notes: notes ?? RecordNotes.none)]);
     }
   }
 
   @override
   void forgetRecordInMemory(String id) {
-    final current = state.asData?.value;
+    final current = _records;
     if (current == null) {
       return;
     }
-    state = AsyncData([
+    _notes.remove(id);
+    _publish([
       for (final e in current)
         if (e.id != id) e,
     ]);
   }
 
+  /// See [CharaDetailRecordStorage._takePlacedBindings].
+  void _takePlacedBindings(List<CharaDetailRecord> records, {required bool publish}) {
+    final changed = [
+      for (final record in records)
+        if (getBy(id: record.id) case final held? when held.metadata.binding != record.metadata.binding) record,
+    ];
+    if (changed.isNotEmpty) _swapInMemory(changed, publish: publish);
+  }
+
   /// Swaps [records] into the in-memory list by id, a no-op if the archive view
-  /// never loaded (the next build reads the updated json from disk).
-  void _swapInMemory(List<CharaDetailRecord> records) {
-    final current = state.asData?.value;
+  /// never loaded (the next build reads the updated json from disk). Where not
+  /// [publish], the list is held unpublished ([publishPendingRecords]).
+  void _swapInMemory(List<CharaDetailRecord> records, {bool publish = true}) {
+    final current = _records;
     if (current == null) {
       return;
     }
     final byId = {for (final record in records) record.id: record};
-    state = AsyncData([for (final e in current) byId[e.id] ?? e]);
+    final swapped = [for (final e in current) byId[e.id] ?? e];
+    if (publish) {
+      _publish(swapped);
+    } else {
+      _pendingRecords = swapped;
+    }
   }
 
-  /// Appends just-archived [records] to the in-memory list, mirroring the active
-  /// store's [CharaDetailRecordStorage.removeRecords].
+  /// Appends just-archived [records] to the in-memory list, each with what its directory holds beside its
+  /// `record.json` ([notesOf]), mirroring the active store's [CharaDetailRecordStorage.removeRecords].
   ///
   /// Used by the archive flow instead of invalidating (and re-scanning every
   /// archived directory from disk). No-op when the archive view has never been
   /// loaded — the next build reads the moved directories straight from disk.
-  void insert(List<CharaDetailRecord> records) {
-    final current = state.asData?.value;
+  void insert(List<({CharaDetailRecord record, RecordNotes notes})> records) {
+    final current = _records;
     if (current == null) {
       return;
     }
-    state = AsyncData([...current, ...records]);
+    for (final (:record, :notes) in records) {
+      _notes[record.id] = notes;
+    }
+    _publish([...current, for (final entry in records) entry.record]);
   }
 
   /// Permanently deletes an archived record's directory and republishes.
@@ -2548,7 +2996,7 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
           () => deleteAllUnlocked({id}),
           declaration: _declaredByTheDeleteClaim,
         );
-        return _declareDeleted(result, info: _pathInfo, store: rootDirectory, effects: effects);
+        return _declareDeleted(result, ref: ref.base, info: _pathInfo, store: rootDirectory, effects: effects);
       },
     );
   }
@@ -2557,17 +3005,28 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
   /// per-record for the same reason: see that method for why one record's
   /// recovery failure must not be a precondition of the whole batch.
   @override
-  Future<RecordDeleteResult> deleteAllAsync(Iterable<String> ids, {required RecordWriteEffects effects}) async {
+  Future<RecordDeleteResult> deleteAllAsync(
+    Iterable<String> ids, {
+    required RecordWriteEffects effects,
+    Future<bool> Function(String id)? onlyIf,
+  }) async {
     return holdForDelete(
       ref.read(longReadRegistryProvider.notifier),
       paths: recordDeleteLongReadPaths(pathInfo: _pathInfo, source: RecordSource.archive, recordIds: ids),
       action: (_) async {
         final succeeded = <String>{};
         final failed = <String>{};
+        final left = <String>{};
         await recordRecoveryGate.runPerRecord(
           rootDirectory.parent.parent,
           {for (final id in ids) id: null},
-          (id, _) async => (await _deleteOneUnlocked(id) ? succeeded : failed).add(id),
+          (id, _) async {
+            if (onlyIf != null && !await onlyIf(id)) {
+              left.add(id);
+            } else {
+              (await _deleteOneUnlocked(id) ? succeeded : failed).add(id);
+            }
+          },
           declaration: _declaredByTheDeleteClaim,
           onNotReady: (id, error, stackTrace) {
             failed.add(id);
@@ -2575,7 +3034,8 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
           },
         );
         return _declareDeleted(
-          _reportDeleted(succeeded: succeeded, failed: failed),
+          _reportDeleted(succeeded: succeeded, failed: failed, left: left),
+          ref: ref.base,
           info: _pathInfo,
           store: rootDirectory,
           effects: effects,
@@ -2626,15 +3086,24 @@ class CharaDetailArchiveStorage extends AsyncNotifier<List<CharaDetailRecord>>
   /// Reads the list back here rather than filtering the snapshot the delete
   /// started from: the erasures are awaited, so a record archived in between
   /// would otherwise be dropped by a republish that never saw it.
-  RecordDeleteResult _reportDeleted({required Set<String> succeeded, required Set<String> failed}) {
-    final records = state.asData?.value;
+  RecordDeleteResult _reportDeleted({
+    required Set<String> succeeded,
+    required Set<String> failed,
+    Set<String> left = const {},
+  }) {
+    final records = _records;
     if (records != null && succeeded.isNotEmpty) {
-      state = AsyncData(records.where((record) => !succeeded.contains(record.id)).toList());
+      _notes.removeWhere((id, _) => succeeded.contains(id));
+      _publish(records.where((record) => !succeeded.contains(record.id)).toList());
     }
     if (failed.isNotEmpty) {
       Toaster.show(ToastData.error(description: "app.file_deletion_error".tr()));
     }
-    return RecordDeleteResult(succeeded: Set.unmodifiable(succeeded), failed: Set.unmodifiable(failed));
+    return RecordDeleteResult(
+      succeeded: Set.unmodifiable(succeeded),
+      failed: Set.unmodifiable(failed),
+      left: Set.unmodifiable(left),
+    );
   }
 }
 
@@ -2644,10 +3113,77 @@ final charaDetailArchiveStorageLoaderProvider =
       retry: retryUnlessStoreOutage,
     );
 
-/// A one-shot request to focus (highlight and scroll to) a record in the table, set to the record id
-/// to focus. The table consumes it once (on load or on change) and resets it to null. Used when the
-/// capture screen navigates to the table on a duplicate, to point at the existing record.
-final charaDetailFocusRecordProvider = settableNotifierProvider<String?>(null);
+/// A request to focus (highlight and scroll to) the record [recordId], which lives in [source].
+///
+/// The source is part of the request so that the table acts on it only against a grid whose rows are of that set
+/// ([Grid.source]): the grid that is on screen when the request is made may still hold the other set's rows.
+@immutable
+class RecordFocusRequest {
+  final String recordId;
+  final RecordSource source;
+
+  const RecordFocusRequest(this.recordId, this.source);
+
+  @override
+  bool operator ==(Object other) => other is RecordFocusRequest && other.recordId == recordId && other.source == source;
+
+  @override
+  int get hashCode => Object.hash(recordId, source);
+
+  @override
+  String toString() => 'RecordFocusRequest($recordId, ${source.name})';
+}
+
+/// A one-shot request to focus a record in the table, set through [requestRecordFocus]. The table consumes it once
+/// its source's rows are on the grid (on load or on change), and resets it to null. Made through
+/// [requestRecordFocus] when the user asks to see a record (the capture screen's record, a shared record's name), and
+/// re-pointed through [relocateRecordFocus] when an operation moves the record a pending request names.
+final charaDetailFocusRecordProvider = settableNotifierProvider<RecordFocusRequest?>(null);
+
+/// Asks the record table to focus [request]'s record: shows the record set it lives in, and leaves the request for
+/// the table to serve once that set's rows are on the grid.
+///
+/// Only a user's request to see a record comes through here, because only that may switch the set the table shows.
+/// The set is switched here, where the request is made, and not by the table: the table is not built while the set
+/// it shows has no record or no visible column, so a switch it made would never happen in exactly the states where
+/// the other set is the one to show. A request in the set already shown switches nothing, so it leaves a selection
+/// in progress alone.
+void requestRecordFocus(RefBase ref, RecordFocusRequest request) {
+  ref.read(charaDetailFocusRecordProvider.notifier).set(request);
+  if (ref.read(recordSourceProvider) != request.source) {
+    setRecordSource(ref, request.source);
+  }
+}
+
+/// Keeps a pending focus request pointing at its record after an operation moved or renamed records: [moved] maps
+/// each id the operation moved to where that record is now, by id and set. A request for any other id is left as it
+/// is, and so is a request already pointing at the new place.
+///
+/// The set the table shows is left alone. It is the user's choice — the set a request switched to, or one switched
+/// to by hand since — and an operation that moves a record is not a request to show it. The request then waits, like
+/// any request for a set not on screen, until the table shows its set.
+void relocateRecordFocus(RefBase ref, Map<String, RecordFocusRequest> moved) {
+  final request = ref.read(charaDetailFocusRecordProvider);
+  final relocated = moved[request?.recordId];
+  if (relocated != null && relocated != request) {
+    ref.read(charaDetailFocusRecordProvider.notifier).set(relocated);
+  }
+}
+
+/// A record a store holds, and the record set it lives in.
+typedef HeldRecord = ({CharaDetailRecord record, RecordSource source});
+
+/// The record [id] in [active] or [archived] — the two stores' published lists — and which of them holds it, or null
+/// when neither does.
+HeldRecord? heldRecordIn({
+  required List<CharaDetailRecord> active,
+  required List<CharaDetailRecord> archived,
+  required String id,
+}) => switch ((active.firstWhereOrNull((e) => e.id == id), archived.firstWhereOrNull((e) => e.id == id))) {
+  (final record?, _) => (record: record, source: RecordSource.active),
+  (null, final record?) => (record: record, source: RecordSource.archive),
+  (null, null) => null,
+};
 
 /// The record list the table should display, following [recordSourceProvider].
 ///
@@ -2674,6 +3210,47 @@ final allRecordsByIdProvider = Provider<Map<String, CharaDetailRecord>>((ref) {
   final archive = ref.watch(charaDetailArchiveStorageLoaderProvider).asData?.value ?? const <CharaDetailRecord>[];
   return {for (final record in archive) record.id: record, for (final record in active) record.id: record};
 });
+
+/// What both stores hold, published only while neither is reading its directory again.
+typedef SettledRecordStores = ({List<CharaDetailRecord> active, List<CharaDetailRecord> archive});
+
+/// Both stores seen together, as they stand once each has finished reading its
+/// directory.
+///
+/// While either store is loading (`isLoading`, its first load or a read-again
+/// after an invalidation) this keeps returning the view it last published, and
+/// moves only when both have settled. A publication that reads both stores
+/// again — [applyRecordsPublished], a merge's wait for fresh stores, a rescan,
+/// the first load — therefore reaches a subscriber once, with both stores' new
+/// lists, instead of once with a new active list beside a stale archive list
+/// (where a record that moved between them is held twice, and one that moved
+/// the other way by neither). The archive is the one that settles later: its
+/// build waits for the active store's ([CharaDetailArchiveStorage.build]), and
+/// the active store's build starts the archive's before it scans
+/// ([CharaDetailRecordStorage.build]), so the archive is already loading when
+/// the active store publishes. Both are watched all the same, so the order is
+/// not what this relies on.
+///
+/// Only the derived view is held, never a write: when both settle, the lists
+/// read are the stores' live ones, including whatever either published while
+/// the view was held. A store in error counts as empty, as it does elsewhere.
+class SettledRecordStoresNotifier extends Notifier<SettledRecordStores> {
+  static const SettledRecordStores _empty = (active: <CharaDetailRecord>[], archive: <CharaDetailRecord>[]);
+
+  @override
+  SettledRecordStores build() {
+    final active = ref.watch(charaDetailRecordStorageLoaderProvider);
+    final archive = ref.watch(charaDetailArchiveStorageLoaderProvider);
+    if (active.isLoading || archive.isLoading) {
+      return stateOrNull ?? _empty;
+    }
+    return (active: active.asData?.value ?? const [], archive: archive.asData?.value ?? const []);
+  }
+}
+
+final settledRecordStoresProvider = NotifierProvider<SettledRecordStoresNotifier, SettledRecordStores>(
+  SettledRecordStoresNotifier.new,
+);
 
 /// The `read`-based counterpart of [displayedRecordsProvider] for a fixed
 /// [source].
@@ -2702,15 +3279,8 @@ CharaDetailRecordMutator recordStorageFor(WidgetRef ref, RecordSource source) {
   }
 }
 
-/// Leaves bulk-selection mode: drops the purpose and clears the checked ids.
-///
-/// The two providers are semantically coupled (a non-null purpose without a
-/// checked set, or vice versa, is meaningless), so every exit path resets both
-/// through here rather than repeating the pair.
-void exitSelection(WidgetRef ref) {
-  ref.read(selectionModeProvider.notifier).set(null);
-  ref.read(selectedRecordIdsProvider.notifier).set(<String>{});
-}
+/// Leaves bulk-selection mode through [SelectionMode.exit].
+void exitSelection(RefBase ref) => ref.read(selectionModeProvider.notifier).exit();
 
 /// Switches the displayed [source] and clears any in-progress selection.
 ///
@@ -2718,7 +3288,7 @@ void exitSelection(WidgetRef ref) {
 /// so leaving them set would leak a stale selection across the switch (and a
 /// confirm could target ids absent from the new source). Routing every source
 /// switch through here keeps that invariant in one place.
-void setRecordSource(WidgetRef ref, RecordSource source) {
+void setRecordSource(RefBase ref, RecordSource source) {
   ref.read(recordSourceProvider.notifier).set(source);
   exitSelection(ref);
 }
@@ -2887,9 +3457,21 @@ class CharaArchiveController extends Notifier<Progress> {
                   archive_executor.ArchiveBatchArgs(items),
                   recoveryGate: debugRecoveryGate,
                 );
+                // Each moved record as the executor left it: its record.json with the binding placed before the
+                // move, its note, and the ids it absorbed, which move with its directory unchanged.
+                final movedRecords = <String, ({CharaDetailRecord record, RecordNotes notes})>{};
                 for (var i = 0; i < ids.length; i++) {
-                  if (results[i]) {
+                  if (results[i] case (:final recordJson, :final note)) {
                     archived.add(ids[i]);
+                    final record = recordJson == null
+                        ? archivedRecordsById[ids[i]]
+                        : CharaDetailRecord.fromRecordJson(utf8.decode(recordJson));
+                    if (record != null) {
+                      movedRecords[ids[i]] = (
+                        record: record,
+                        notes: RecordNotes(archive: note, absorbed: activeStore.notesOf(ids[i])?.absorbed),
+                      );
+                    }
                   } else {
                     failed++;
                   }
@@ -2899,8 +3481,14 @@ class CharaArchiveController extends Notifier<Progress> {
                   // Move the records into the archive store in memory, mirroring the active
                   // store's surgical removal, instead of invalidating and re-scanning every
                   // archived directory from disk. A no-op if the archive view never loaded.
-                  final archivedRecords = [for (final id in archived) archivedRecordsById[id]].nonNulls.toList();
-                  ref.read(charaDetailArchiveStorageLoaderProvider.notifier).insert(archivedRecords);
+                  ref.read(charaDetailArchiveStorageLoaderProvider.notifier).insert([
+                    for (final id in archived) ?movedRecords[id],
+                  ]);
+                  // A name pressed during the batch found its record still active, which the active store keeps
+                  // publishing until here.
+                  relocateRecordFocus(ref.base, {
+                    for (final id in archived) id: RecordFocusRequest(id, RecordSource.archive),
+                  });
                 }
               } catch (error, stackTrace) {
                 // Catches everything on purpose, rather than listing the types that reach
@@ -2968,6 +3556,11 @@ class CharaArchiveController extends Notifier<Progress> {
         ),
       );
       effects.totals.apply(TotalsScope.recordRoot(pathInfo));
+    }
+    // An archive the user made is an edit of what sync carries; a round of sync archives through its own place, not
+    // here.
+    if (archived.isNotEmpty && ref.mounted) {
+      ref.read(syncLocalEditsProvider.notifier).edited();
     }
     if (archived.isNotEmpty) {
       Toaster.show(
@@ -3192,12 +3785,12 @@ Future<void> runArchiveGeometryMigrationIfNeeded(
 /// break that. Nothing on the UI isolate can interleave with it, but it is not
 /// excluded from a critical section a worker isolate is holding.
 ///
-/// The second is the native capture process, which writes `active/<id>` itself
-/// (it is handed `storage_dir` in `platform_controller.dart`) and only then
-/// announces the id to Dart. [InProcessNamedLocks] is an in-process data
-/// structure, so no acquisition on this side can exclude it; what bounds it is
-/// that native writes a record directory it alone knows about until the
-/// announcement.
+/// The second is the native capture process, which assembles a new record
+/// under the scratch root, moves it into `active/<id>` itself (it is handed
+/// `storage_dir` in `platform_controller.dart`) and only then announces the id
+/// to Dart. [InProcessNamedLocks] is an in-process data structure, so no
+/// acquisition on this side can exclude it; what bounds it is that the
+/// directory native moves in is complete, under an id nothing else has used.
 final recordMutationLockUnavailabilityProvider = Provider<RecordMutationLockUnavailableReason?>((ref) {
   return probeRecordMutationLockUnavailability();
 });
@@ -3227,5 +3820,7 @@ final charaDetailQuarantineCountProvider = FutureProvider<int>((ref) async {
   if (!await dir.exists()) {
     return 0;
   }
-  return dir.list(recursive: false, followLinks: false).length;
+  // Directories only: each is one thing set aside. The shelf's own list of the ids the user deleted is a file beside
+  // them (`quarantineUserDeletedName`), and holds nothing that is on the shelf.
+  return dir.list(recursive: false, followLinks: false).where((entry) => entry is DirectoryPath).length;
 });

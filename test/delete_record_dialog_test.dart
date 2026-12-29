@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_symbols_icons/symbols.dart';
+import 'package:umacapture/src/chara_detail/record_sync.dart' show syncOnProvider;
 import 'package:umacapture/src/chara_detail/chara_detail_record.dart';
 import 'package:umacapture/src/chara_detail/storage.dart';
 import 'package:umacapture/src/core/path_entity.dart';
@@ -63,7 +64,11 @@ class _FakeRecordStorage extends CharaDetailRecordStorage {
       deleteAllAsync([id], effects: effects);
 
   @override
-  Future<RecordDeleteResult> deleteAllAsync(Iterable<String> ids, {required RecordWriteEffects effects}) {
+  Future<RecordDeleteResult> deleteAllAsync(
+    Iterable<String> ids, {
+    required RecordWriteEffects effects,
+    Future<bool> Function(String id)? onlyIf,
+  }) {
     final idSet = ids.toSet();
     deleteAllCalls.add(idSet);
     final gate = Completer<void>();
@@ -115,7 +120,11 @@ class _AnsweringRecordStorage extends CharaDetailRecordStorage {
   }
 
   @override
-  Future<RecordDeleteResult> deleteAllAsync(Iterable<String> ids, {required RecordWriteEffects effects}) {
+  Future<RecordDeleteResult> deleteAllAsync(
+    Iterable<String> ids, {
+    required RecordWriteEffects effects,
+    Future<bool> Function(String id)? onlyIf,
+  }) {
     calls.add('deleteAllAsync');
     return _answer(ref.read(longReadRegistryProvider.notifier), ids);
   }
@@ -134,6 +143,7 @@ final _layout = PathInfo(
 Future<ProviderContainer> _open(WidgetTester tester, CharaDetailRecordStorage storage, {required bool bulk}) async {
   final container = ProviderContainer(
     overrides: [
+      syncOnProvider.overrideWithValue(false),
       charaDetailRecordStorageLoaderProvider.overrideWith(() => storage),
       pathInfoProvider.overrideWithValue(_layout),
       pathLayoutProvider.overrideWithValue(_layout),
@@ -227,7 +237,12 @@ class _ShowSingleButton extends ConsumerWidget {
 
 Future<({ProviderContainer container, _FakeRecordStorage storage})> _pump(WidgetTester tester) async {
   final storage = _FakeRecordStorage();
-  final container = ProviderContainer(overrides: [charaDetailRecordStorageLoaderProvider.overrideWith(() => storage)]);
+  final container = ProviderContainer(
+    overrides: [
+      syncOnProvider.overrideWithValue(false),
+      charaDetailRecordStorageLoaderProvider.overrideWith(() => storage),
+    ],
+  );
   addTearDown(container.dispose);
   container.read(selectionModeProvider.notifier).set(SelectionPurpose.delete);
   container.read(selectedRecordIdsProvider.notifier).set({'a', 'b'});
@@ -257,7 +272,12 @@ Future<({ProviderContainer container, _FakeRecordStorage storage})> _pump(Widget
 /// tap the same barrier coordinate with no delete under way.
 Future<ProviderContainer> _pumpUnconfirmed(WidgetTester tester) async {
   final storage = _FakeRecordStorage();
-  final container = ProviderContainer(overrides: [charaDetailRecordStorageLoaderProvider.overrideWith(() => storage)]);
+  final container = ProviderContainer(
+    overrides: [
+      syncOnProvider.overrideWithValue(false),
+      charaDetailRecordStorageLoaderProvider.overrideWith(() => storage),
+    ],
+  );
   addTearDown(container.dispose);
   container.read(selectionModeProvider.notifier).set(SelectionPurpose.delete);
   container.read(selectedRecordIdsProvider.notifier).set({'a', 'b'});
@@ -281,6 +301,7 @@ Future<({ProviderContainer container, _FakeRecordStorage storage})> _pumpSingle(
   final temp = DirectoryPath(Directory.systemTemp.path);
   final container = ProviderContainer(
     overrides: [
+      syncOnProvider.overrideWithValue(false),
       charaDetailRecordStorageLoaderProvider.overrideWith(() => storage),
       pathInfoProvider.overrideWithValue(
         PathInfo(documentDir: temp, supportDir: temp, executableDir: temp, downloadDir: temp),
@@ -354,6 +375,25 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a plain tap on the confirm deletes nothing; only the long press does', (tester) async {
+    final container = await _pumpUnconfirmed(tester);
+    final storage = container.read(charaDetailRecordStorageLoaderProvider.notifier) as _FakeRecordStorage;
+    final confirm = find.widgetWithIcon(FilledButton, Symbols.delete_rounded);
+
+    await tester.tap(confirm);
+    await tester.pump();
+    expect(storage.deleteAllCalls, isEmpty);
+    expect(find.byType(BulkDeleteRecordDialog), findsOneWidget);
+
+    // The same finder confirms when held, so the tap above did reach the button.
+    await tester.longPress(confirm);
+    await tester.pump();
+    expect(storage.deleteAllCalls, [
+      {'a', 'b'},
+    ]);
+    await _expectHeldDeleteFinished(tester, storage, find.byType(BulkDeleteRecordDialog));
+  });
+
   testWidgets('survives the dialog being closed while the delete runs', (tester) async {
     final h = await _pump(tester);
 
@@ -421,6 +461,7 @@ void main() {
     final temp = DirectoryPath(Directory.systemTemp.path);
     final container = ProviderContainer(
       overrides: [
+        syncOnProvider.overrideWithValue(false),
         charaDetailRecordStorageLoaderProvider.overrideWith(() => storage),
         pathInfoProvider.overrideWithValue(
           PathInfo(documentDir: temp, supportDir: temp, executableDir: temp, downloadDir: temp),

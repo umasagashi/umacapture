@@ -5,7 +5,8 @@
 
 The record comparison is run.py's own: it imports normalize / _sort_key / _dumps from
 native/test/integration/run.py (read-only), so the volatile metadata strip and the canonical order
-are exactly the golden suite's, not a copy.
+are exactly the golden suite's, not a copy. The fields the app adds to what the recognizer wrote are
+taken out by tool/stored_record.py; any other field a golden does not have is a mismatch.
 
 Exit 0 only when every check passes. A run can never pass vacuously:
   * the golden must be a non-empty list, and the run must hold at least one active record;
@@ -25,6 +26,9 @@ import json
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stored_record import recognized_part  # noqa: E402
 
 ERROR_PATTERNS = [
     r"ignoring unreadable resize facts",
@@ -111,7 +115,7 @@ def main():
     for p, t in texts.items():
         m = ACTIVE_RECORD.match(p)
         if m:
-            record_dirs[m.group(1)] = rp.normalize(json.loads(t))
+            record_dirs[m.group(1)] = recognized_part(rp, json.loads(t))
     recs = list(record_dirs.values())
     print(f"RECORDS {len(recs)} GOLDEN {len(golden) if isinstance(golden, list) else '?'}")
     if not recs:

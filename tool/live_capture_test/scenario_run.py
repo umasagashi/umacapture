@@ -40,9 +40,11 @@ harness as a plan file (`build_plan`, passed with `--plan`). Every clip's captur
 the harness's per-clip observations, which returns reason codes rather than a bare boolean.
 
 Normalisation is NOT reimplemented. `native/test/integration/run.py` is imported and its
-`normalize` / `collect_records` / `_sort_key` / `_dumps` are called, so the four volatile keys
-(record_id, trainer_id, captured_date, recognizer_version), the record sort order and the exact
-serialisation are the golden suite's by construction and cannot drift from it.
+`normalize` / `_sort_key` / `_dumps` are called, so the four volatile keys (record_id, trainer_id,
+captured_date, recognizer_version), the record sort order and the exact serialisation are the golden
+suite's by construction and cannot drift from it. Only the reading differs, in `collect_app_records`:
+the goldens hold the recognizer's `recognized.json`, which the app composes into `record.json` and
+deletes, so what the app stores is that result plus the fields `tool/stored_record.py` lists.
 """
 
 from __future__ import annotations
@@ -60,6 +62,9 @@ from pathlib import Path
 # Single source of truth for the scratch data root and the harness's own path: the runner must
 # look for the records exactly where the harness told the app to write them.
 import app_drive_run
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stored_record import recognized_part  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -280,7 +285,7 @@ def expectation_failure(golden_text: str, golden: Path) -> str | None:
     SCHEMA as its own key, on the same footing, and not as a golden that happens to be `[]`.
 
     The two neighbouring shapes -- text that is not JSON, and JSON that is not a list of records --
-    are refused by the same function for the same reason: `collect_records` can only ever produce a
+    are refused by the same function for the same reason: `collect_app_records` can only ever produce a
     list, so neither can be an expectation the app could meet, and a bare mismatch would report the
     scenario's own broken input as a recognition failure.
     """
@@ -745,6 +750,26 @@ def _judge_merge(j: Judgement, i: int, want: dict, seen: dict, record_id, disk: 
                                                f"({remaining}, tile {tile})")
 
 
+def collect_app_records(golden_suite, scratch: Path) -> list[dict]:
+    """The recognizer's results in the app's active store, normalised and ordered as the goldens are.
+
+    The app's counterpart of the golden suite's `collect_records`, which reads the `recognized.json`
+    a CLI run leaves. The app leaves none: it composes each into `record.json`, so that is read here
+    and the fields the app adds, and nothing else, are taken back out of it (`recognized_part`).
+
+    A record that cannot be read in that form raises ScenarioError naming the file: it says nothing
+    about what was recognised, so it is not a mismatch.
+    """
+    records = []
+    for path in (scratch / "storage" / "chara_detail" / "active").glob("*/record.json"):
+        try:
+            record = recognized_part(golden_suite, json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
+            raise ScenarioError(f"stored record {path} cannot be read: {type(error).__name__}: {error}") from error
+        records.append(record)
+    return sorted(records, key=golden_suite._sort_key)
+
+
 def read_disk(scratch: Path, record_ids: list[str]) -> dict:
     """What the scratch root holds for each record id, in the shape `judge_clips` reads.
 
@@ -868,11 +893,17 @@ def main() -> int:
             print(f"ERROR {scenario['name']}: {reason}", file=sys.stderr)
         return 2
 
-    # The golden suite's own collection: normalise (drop the four volatile metadata keys), then
-    # sort by canonical content, then serialise. Same functions the committed goldens are compared
-    # with, called on the app's storage tree instead of a `replay` temp dir.
+    # The app's records in the goldens' form: the recognizer's part of each stored record, through the
+    # normalisation, order and serialisation the committed goldens are compared with.
     scratch = app_drive_run.SCRATCH_ROOT.resolve()
-    actual = golden_suite.collect_records(scratch)
+    try:
+        actual = collect_app_records(golden_suite, scratch)
+    except ScenarioError as error:
+        verdict["invalid_run"] = [str(error)]
+        (RUNS / f"scenario_result_{tag}.json").write_text(
+            json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"ERROR {scenario['name']}: {error}", file=sys.stderr)
+        return 2
     actual_text = golden_suite._dumps(actual)
     golden_text = resolve(scenario["golden"]).read_text(encoding="utf-8")
     verdict["records_found"] = len(actual)

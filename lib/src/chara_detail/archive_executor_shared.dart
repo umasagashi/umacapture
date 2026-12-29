@@ -1,4 +1,9 @@
+import 'dart:typed_data';
+
+import '/src/chara_detail/chara_detail_record.dart';
 import '/src/chara_detail/image_converter.dart';
+import '/src/chara_detail/record_archive_state.dart';
+import '/src/chara_detail/record_binding.dart';
 import '/src/core/fs/record_directory_transaction.dart';
 import '/src/core/fs/record_mutation_lock.dart';
 import '/src/core/fs/record_recovery_gate.dart';
@@ -8,50 +13,95 @@ import '/src/core/utils.dart';
 
 import 'archive_executor_types.dart';
 
-const _archiveImageNames = ['skill.png', 'factor.png', 'campaign.png'];
+/// Every image file a record directory may hold ([isRecordImageFile]).
+final _archivedImageFileNames = [
+  for (final image in recordBindingImages) ...['$image.png', '$image.jpg', '$image.json'],
+  traineeIconFileName,
+];
+
+/// What an archive with [option] does to the image files of a record directory that holds [names]: the PNGs it reduces
+/// to their JPEGs ([archiveJpegOf]) — each let go of once its JPEG is written, and kept where it cannot be decoded —,
+/// and the files it removes. With resized images every PNG is reduced and nothing else changes; without images every
+/// image file goes ([isRecordImageFile]), the reduced JPEGs, the geometry and the icon cut from the factor image
+/// included: a record with no images holds none of either form. Pure.
+({List<String> reduced, Set<String> removed}) archivedImagePlan(ArchiveImageOption option, Set<String> names) =>
+    switch (option) {
+      ArchiveImageOption.resizedJpeg => (
+        reduced: [
+          for (final image in recordBindingImages)
+            if (names.contains('$image.png')) '$image.png',
+        ],
+        removed: const {},
+      ),
+      ArchiveImageOption.none => (
+        reduced: const [],
+        removed: {
+          for (final name in names)
+            if (isRecordImageFile(name)) name,
+        },
+      ),
+    };
+
+/// What an archived record carries in the archive store beside its images, as the archive left it: its `record.json`
+/// with the binding placed before the move (null where none could be read), and its archive note.
+typedef ArchivedRecord = ({Uint8List? recordJson, RecordArchiveNote note});
 
 /// Native implementation, called from [archive_executor_io.dart] in one worker
 /// isolate. Its directory rename preserves the native filesystem's atomic
 /// behavior, while image cleanup uses the same asynchronous implementation as
 /// the web transaction path.
-Future<List<bool>> archiveRecordsOnNative(ArchiveBatchArgs args) async {
-  final results = <bool>[];
+///
+/// Each item answers what its record carries in the archive store, or null where it was not archived.
+Future<List<ArchivedRecord?>> archiveRecordsOnNative(ArchiveBatchArgs args) async {
+  final results = <ArchivedRecord?>[];
   for (final item in args.items) {
     results.add(await archiveRecordOnNative(item));
   }
   return results;
 }
 
-Future<bool> archiveRecordOnNative(ArchiveRecordArgs args) async {
+/// The bytes the archive store takes for a record whose binding was placed: only those written to its `record.json`.
+/// Where the write was refused, none, so the store takes the record as it was before the move and a round works its
+/// binding out again instead of taking it as placed.
+Uint8List? _storedBytes(PlacedRecordJson? placed) => placed != null && placed.stored ? placed.bytes : null;
+
+/// Archives one record; answers what it carries in the archive store, or null where it was not archived.
+Future<ArchivedRecord?> archiveRecordOnNative(ArchiveRecordArgs args) async {
   try {
     final srcDir = DirectoryPath(args.srcDirPath);
-    if (!srcDir.existsSync()) return false;
+    if (!srcDir.existsSync()) return null;
     if (DirectoryPath(args.dstDirPath).existsSync()) {
       logger.e('Cannot archive ${args.srcDirPath}: destination ${args.dstDirPath} already exists.');
-      return false;
+      return null;
     }
+    final recordJson = _storedBytes(await placeRecordBindingUnlocked(srcDir));
+    // The rename carries the choice with the record: it is in archive/ with this state, or still in active/.
+    final note = await noteArchiveChoiceUnlocked(srcDir, args.option);
     final dstDir = srcDir.moveSyncSafe(DirectoryPath(args.dstDirPath));
-    if (dstDir == null) return false;
+    if (dstDir == null) return null;
     await _disposeArchivedImagesAsync(dstDir, args.option);
-    return true;
+    return (recordJson: recordJson, note: note);
   } catch (error, stackTrace) {
     logger.e('Failed to archive record ${args.srcDirPath}.', error, stackTrace);
-    return false;
+    return null;
   }
 }
 
 /// Web/OPFS implementation. A pre-existing destination is only resumed when it
 /// is an exact duplicate of the active tree; any partial or divergent tree is
 /// deliberately left untouched for recovery instead of being overwritten.
-Future<List<bool>> archiveRecordsAsync(ArchiveBatchArgs args, {RecordRecoveryGate? recoveryGate}) async {
-  final results = <bool>[];
+///
+/// Answers per item as [archiveRecordsOnNative] does.
+Future<List<ArchivedRecord?>> archiveRecordsAsync(ArchiveBatchArgs args, {RecordRecoveryGate? recoveryGate}) async {
+  final results = <ArchivedRecord?>[];
   for (final item in args.items) {
     results.add(await archiveRecordAsync(item, recoveryGate: recoveryGate));
   }
   return results;
 }
 
-Future<bool> archiveRecordAsync(
+/// Archives one record under its lock; answers as [archiveRecordOnNative] does.
+Future<ArchivedRecord?> archiveRecordAsync(
   ArchiveRecordArgs args, {
   RecordRecoveryGate? recoveryGate,
   RecordMutationLock? mutationLock,
@@ -72,10 +122,14 @@ Future<bool> archiveRecordAsync(
   );
 }
 
-Future<bool> _archiveRecordAsyncLocked(ArchiveRecordArgs args) async {
+Future<ArchivedRecord?> _archiveRecordAsyncLocked(ArchiveRecordArgs args) async {
   try {
     final srcDir = DirectoryPath(args.srcDirPath);
     final dstDir = DirectoryPath(args.dstDirPath);
+    // Before the images are let go of, under the record lock this leg holds; the desktop leg does the same.
+    final recordJson = _storedBytes(await placeRecordBindingUnlocked(srcDir));
+    // The transaction carries the choice with the record, and a reload resumes or rolls back both together.
+    final note = await noteArchiveChoiceUnlocked(srcDir, args.option);
     final result = await RecordDirectoryTransaction().execute(
       RecordDirectoryTransactionSpec(
         recordId: srcDir.name,
@@ -87,12 +141,12 @@ Future<bool> _archiveRecordAsyncLocked(ArchiveRecordArgs args) async {
     );
     if (!result.isCommitted) {
       logger.e('Archive transaction for ${args.srcDirPath} stopped with ${result.name}.');
-      return false;
+      return null;
     }
-    return true;
+    return (recordJson: recordJson, note: note);
   } catch (error, stackTrace) {
     logger.e('Failed to archive record ${args.srcDirPath}.', error, stackTrace);
-    return false;
+    return null;
   }
 }
 
@@ -151,6 +205,18 @@ Future<void> cleanupCommittedArchiveTransactionUnlocked(
   await _disposeArchivedImagesAsync(spec.destination, option, failOnError: failOnError);
 }
 
+/// Gives the images of the archived record in [recordDir] the form [state] holds them in, as an archive does: reduced
+/// JPEGs for [RecordArchiveState.jpeg], none for [RecordArchiveState.none]. Best-effort, as an archive's disposition
+/// is. The caller holds the record's lock.
+Future<void> shapeArchivedImagesUnlocked(DirectoryPath recordDir, RecordArchiveState state) async {
+  final option = switch (state) {
+    RecordArchiveState.normal => null,
+    RecordArchiveState.jpeg => ArchiveImageOption.resizedJpeg,
+    RecordArchiveState.none => ArchiveImageOption.none,
+  };
+  if (option != null) await _disposeArchivedImagesAsync(recordDir, option);
+}
+
 /// Drops or downscales a committed archive's recognition images.
 ///
 /// Image disposition is best-effort on every platform ("once the move succeeded,
@@ -167,51 +233,43 @@ Future<void> _disposeArchivedImagesAsync(
 }) async {
   try {
     await recordDir.filePath('prediction.json').delete(emptyOk: true);
-    if (option == ArchiveImageOption.resizedJpeg) {
-      final imageNames = <String>[];
-      final srcs = <String>[];
-      final dsts = <String>[];
-      for (final imageName in _archiveImageNames) {
-        final png = recordDir.filePath(imageName);
-        if (await png.exists()) {
-          imageNames.add(imageName);
-          srcs.add(png.path);
-          dsts.add(recordDir.filePath(imageName.replaceAll('.png', '.jpg')).path);
-        }
+    final plan = archivedImagePlan(option, {
+      for (final name in _archivedImageFileNames)
+        if (await recordDir.filePath(name).exists()) name,
+    });
+    final imageNames = plan.reduced;
+    final srcs = [for (final imageName in imageNames) recordDir.filePath(imageName).path];
+    final dsts = [for (final imageName in imageNames) recordDir.filePath(imageName.replaceAll('.png', '.jpg')).path];
+    final results = srcs.isEmpty
+        ? const <ImageConvertResult?>[]
+        : await convertPngBatchAsync(ImageConvertArgs(srcs, dsts));
+    for (var i = 0; i < imageNames.length; i++) {
+      final imageName = imageNames[i];
+      final jpg = recordDir.filePath(imageName.replaceAll('.png', '.jpg'));
+      final result = i < results.length ? results[i] : null;
+      if (result == null) {
+        // Undecodable input: keep the original PNG and its unscaled geometry.
+        logger.w('Kept archived image ${recordDir.filePath(imageName).path}: it could not be converted.');
+        continue;
       }
-      final results = srcs.isEmpty
-          ? const <ImageConvertResult?>[]
-          : await convertPngBatchAsync(ImageConvertArgs(srcs, dsts));
-      for (var i = 0; i < imageNames.length; i++) {
-        final imageName = imageNames[i];
-        final jpg = recordDir.filePath(imageName.replaceAll('.png', '.jpg'));
-        final result = i < results.length ? results[i] : null;
-        if (result == null) {
-          // Undecodable input: keep the original PNG and its unscaled geometry.
-          logger.w('Kept archived image ${recordDir.filePath(imageName).path}: it could not be converted.');
-          continue;
-        }
-        try {
-          await scaleIntersectionJsonAsync(
-            recordDir.filePath(imageName.replaceAll('.png', '.json')),
-            newWidth: result.dstWidth,
-            newHeight: result.dstHeight,
-          );
-        } catch (error, stackTrace) {
-          // Malformed geometry json: also record content, so also never fatal.
-          // The JPEG below still replaces the PNG; only the (already broken)
-          // layout box stays at its original size.
-          logger.e('Failed to rescale geometry for ${recordDir.filePath(imageName).path}.', error, stackTrace);
-        }
-        if (await jpg.exists()) {
-          await recordDir.filePath(imageName).delete(emptyOk: true);
-        }
+      try {
+        await scaleIntersectionJsonAsync(
+          recordDir.filePath(imageName.replaceAll('.png', '.json')),
+          newWidth: result.dstWidth,
+          newHeight: result.dstHeight,
+        );
+      } catch (error, stackTrace) {
+        // Malformed geometry json: also record content, so also never fatal.
+        // The JPEG below still replaces the PNG; only the (already broken)
+        // layout box stays at its original size.
+        logger.e('Failed to rescale geometry for ${recordDir.filePath(imageName).path}.', error, stackTrace);
       }
-    } else {
-      for (final imageName in _archiveImageNames) {
+      if (await jpg.exists()) {
         await recordDir.filePath(imageName).delete(emptyOk: true);
-        await recordDir.filePath(imageName.replaceAll('.png', '.json')).delete(emptyOk: true);
       }
+    }
+    for (final name in plan.removed) {
+      await recordDir.filePath(name).delete(emptyOk: true);
     }
   } catch (error, stackTrace) {
     logger.e('Failed to dispose archived images in ${recordDir.path}.', error, stackTrace);

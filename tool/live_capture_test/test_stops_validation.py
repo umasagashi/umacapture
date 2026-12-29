@@ -258,7 +258,7 @@ class AGoldenMustStateAnExpectationARunCanFailToMeet(unittest.TestCase):
             self.assertIsNotNone(scenario_run.expectation_failure(text, self.GOLDEN), text)
 
     def test_a_golden_that_is_not_json_is_refused(self):
-        """`collect_records` can only ever produce a list, so unparseable text is not an expectation
+        """`collect_app_records` can only ever produce a list, so unparseable text is not an expectation
         the app could meet either. Red if the parse failure were swallowed and the run allowed to
         report the scenario's own broken input as a recognition mismatch."""
         self.assertIsNotNone(scenario_run.expectation_failure("not json at all", self.GOLDEN))
@@ -1207,16 +1207,23 @@ class MainTurnsAnErrorStatusIntoExitTwo(unittest.TestCase):
     the golden exits 2. Red if `main()` computed `harness_status_failure` and dropped it -- the
     pure-function tests (`AnErrorSummaryIsNeverAVerdict`) cannot see that."""
 
-    def run_main(self, status: str, clips: list | None = None) -> int:
+    def run_main(self, status: str, clips: list | None = None, *, stored: dict | None = None,
+                 golden_records: list | None = None) -> int:
+        """`main()` over a scratch root whose active store holds `stored` ({record id: record.json, as an
+        object or, for a file that is not JSON, as its text}).
+        The verdict file it wrote is left in `self.verdict` when there is one."""
         import tempfile
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(__import__("shutil").rmtree, tmp, True)
         golden = tmp / "golden.json"
-        golden.write_text("[]", encoding="utf-8")
+        golden.write_text(scenario_run.load_golden_suite()._dumps(golden_records or []), encoding="utf-8")
+        for record_id, record in (stored or {}).items():
+            directory = tmp / "storage/chara_detail/active" / record_id
+            directory.mkdir(parents=True)
+            text = record if isinstance(record, str) else json.dumps(record)
+            (directory / "record.json").write_text(text, encoding="utf-8")
         scenario = {"name": "t", "sync": False, "config": {}, "settings": {}, "expect_links": [],
                     "clips": [{"clip": str(tmp / "c.mp4")}], "golden": str(golden)}
-        suite = type("Suite", (), {"collect_records": staticmethod(lambda root: []),
-                                   "_dumps": staticmethod(lambda records: "[]")})
 
         def harness(command, timeout, log):
             tag, run_id = command[command.index("--tag") + 1], command[command.index("--run-id") + 1]
@@ -1229,13 +1236,15 @@ class MainTurnsAnErrorStatusIntoExitTwo(unittest.TestCase):
         with mock.patch.object(scenario_run, "load_scenario", return_value=scenario), \
                 mock.patch.object(scenario_run, "preflight"), \
                 mock.patch.object(app_drive_run, "validate_plan", side_effect=lambda plan, where: plan), \
-                mock.patch.object(scenario_run, "load_golden_suite", return_value=suite), \
                 mock.patch.object(scenario_run, "run_harness", side_effect=harness), \
                 mock.patch.object(scenario_run, "RUNS", tmp), \
                 mock.patch.object(app_drive_run, "SCRATCH_ROOT", tmp), \
                 mock.patch.object(sys, "argv", ["scenario_run.py", "s.json", "--tag", "t"]), \
                 mock.patch("builtins.print"):
-            return scenario_run.main()
+            code = scenario_run.main()
+        written = tmp / "scenario_result_t.json"
+        self.verdict = json.loads(written.read_text(encoding="utf-8")) if written.is_file() else None
+        return code
 
     def test_an_error_summary_with_matching_records_exits_two(self):
         self.assertEqual(self.run_main("error"), 2)
@@ -1250,6 +1259,53 @@ class MainTurnsAnErrorStatusIntoExitTwo(unittest.TestCase):
         scenario stating a per-clip expectation -- a single-clip scenario states none, so it would pass
         on the records alone."""
         self.assertEqual(self.run_main("ok", clips=[seen("X", capture=None)]), 2)
+
+    # What the recognizer read, as a golden states it, and the same record as the app stores it: the
+    # volatile keys, and every field the app adds (the last three only after a merge).
+    GOLDEN_RECORD = {"metadata": {"format_version": "2.0.0", "region": "JPN", "stage": "active",
+                                  "strategy": 2, "record_type": "Standard", "relation_bonus": 0},
+                     "evaluation_value": 12345}
+
+    def app_record(self, **metadata) -> dict:
+        added = {"record_id": {"self": "X", "parent1": "P"}, "trainer_id": "T", "captured_date": "D",
+                 "recognizer_version": "V", "body_written_at": 1798502400000,
+                 "binding": {"skill_png": "a" * 64}, "geometry": {"skill": {"png": [0, 0, 1, 1]}},
+                 "icon": "b" * 64}
+        return {**self.GOLDEN_RECORD, "metadata": {**self.GOLDEN_RECORD["metadata"], **added, **metadata}}
+
+    def test_a_record_in_the_apps_form_matches_its_golden(self):
+        """Red if the app's store were read as a CLI output directory (`recognized.json`, which the app
+        deletes once it is composed), or if a field the app adds were compared with the golden."""
+        self.assertEqual(self.run_main("ok", stored={"X": self.app_record()},
+                                       golden_records=[self.GOLDEN_RECORD]), 0)
+        self.assertEqual(self.verdict["records_found"], 1)
+
+    def test_a_stored_record_that_differs_from_its_golden_is_a_mismatch(self):
+        """Red if taking the app's fields out took out more than the listed ones: a value the golden
+        states, or a field nobody has judged. `records_found` keeps an empty collection from passing
+        for a detected difference."""
+        cases = {"a recognised value": {**self.app_record(), "evaluation_value": 12346},
+                 "a value the app places and the golden states": self.app_record(relation_bonus=1),
+                 "an unknown metadata field": self.app_record(added_later=1),
+                 "an unknown record field": {**self.app_record(), "added_later": 1}}
+        for name, record in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_main("ok", stored={"X": record},
+                                               golden_records=[self.GOLDEN_RECORD]), 1)
+                self.assertEqual((self.verdict["records_found"], self.verdict["match"]), (1, False))
+
+    def test_a_stored_record_that_cannot_be_read_is_not_a_mismatch(self):
+        """Red if reading the store let the error out of `main()`: an uncaught exception exits 1, the
+        code of a mismatch, and leaves no verdict file naming the record."""
+        cases = {"cut-off JSON": json.dumps(self.app_record())[:-20],
+                 "no metadata": {"evaluation_value": 12345},
+                 "metadata that is not an object": {**self.app_record(), "metadata": None},
+                 "not an object": []}
+        for name, record in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_main("ok", stored={"X": record},
+                                               golden_records=[self.GOLDEN_RECORD]), 2)
+                self.assertIn("record.json cannot be read", self.verdict["invalid_run"][0])
 
 
 if __name__ == "__main__":

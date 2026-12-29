@@ -67,6 +67,26 @@ class Const {
 
   static String get xUrl => "https://x.com/umasagashi";
 
+  /// The origin of the record-sharing server: its API under `/api/`, and the shared pages under `/r/`.
+  ///
+  /// Web and Windows read the same value. A staging build replaces it with
+  /// `--dart-define=UMACAPTURE_SHARING_ORIGIN=<origin>`; the staging web app is served from that same
+  /// origin, which the API requires because `/api/*` answers no CORS.
+  static String get sharingOrigin =>
+      const String.fromEnvironment("UMACAPTURE_SHARING_ORIGIN", defaultValue: "https://umacapture.com");
+
+  /// The privacy policy, a static page served from [sharingOrigin] next to the shared pages.
+  ///
+  /// Built on [sharingOrigin] rather than on the origin the app is served from: the Windows app has no origin to
+  /// resolve against, and a staging web build is served from its staging sharing origin anyway.
+  static Uri get privacyUrl => Uri.parse("$sharingOrigin/privacy/");
+
+  /// The trial-release notice, served next to [privacyUrl] and built the same way.
+  static Uri get noticeUrl => Uri.parse("$sharingOrigin/notice/");
+
+  /// The terms of service, served next to [privacyUrl] and built the same way.
+  static Uri get termsUrl => Uri.parse("$sharingOrigin/terms/");
+
   static RegExp get uninstallerPattern => RegExp(r"unins[0-9]+\.exe");
 
   static Uri get sentrySampleUrl => Uri.parse("$moduleUrlRoot/sentry_sample.json");

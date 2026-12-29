@@ -107,6 +107,6 @@ and the profile are gone after each run.
 Does not prove: Firefox (Chrome only); a real `getDisplayMedia` share (the track is a
 `canvas.captureStream(30)` of the clip: no window-capture backend, unrecorded frame pacing);
 hidden-tab throttling; the band's downscale arm (both clips are 720 wide); network paths (module
-download and Sentry are blocked); CanvasKit and fonts as Google serves them (substituted locally).
+download, news, accounts, sharing, sync and Sentry are blocked); CanvasKit and fonts as Google serves them (substituted locally).
 An import stops waiting once the console has been quiet for 20 s after the first `prediction.json`,
 so a record written later than that would be missed.

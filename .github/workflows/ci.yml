@@ -216,7 +216,9 @@ jobs:
           if-no-files-found: warn
 
   # The required check "Flutter unit/widget tests". It runs no work of its own: it only decides
-  # whether the Flutter jobs it depends on -- the browser suites included -- all succeeded. The
+  # whether the jobs it depends on -- the browser suites, the sharing Worker's suite and the OGP image
+  # function's suite included --
+  # all succeeded. The
   # browser job is gated here rather than as a required context of its own, so the gate is
   # reviewed with the workflow and a skipped browser job fails it instead of passing. `if: always()` is what makes it a gate.
   # Without it, a failed, cancelled or skipped dependency would make GitHub skip this job, and a
@@ -226,7 +228,7 @@ jobs:
   # no project code, and it is the runner that picks such a job up soonest.
   flutter-tests:
     name: Flutter unit/widget tests
-    needs: [flutter-test-shards, flutter-static, flutter-web, browser-tests]
+    needs: [flutter-test-shards, flutter-static, flutter-web, browser-tests, server-tests, og-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -438,10 +440,18 @@ jobs:
       #     the files above were just re-downloaded from those URLs -- and that the committed
       #     coi-serviceworker.js, the committed license texts and the committed first-party
       #     allowlist are all consistent with the manifest.
-      #   * It does NOT validate the committed assets/web_license_info.json. CI cannot build
-      #     the emsdk core, so it regenerates a strictly smaller artifact (upstream entries
-      #     only) and overwrites the committed one; `git diff --exit-code` would therefore
-      #     always fail here. --ci-artifact asserts that smaller shape explicitly instead:
+      #   * It validates the committed assets/web_license_info.json against the manifest, and
+      #     does so FIRST, before build_runner overwrites it: --require-current asserts the
+      #     committed artifact is exactly what codegen writes from tool/web_deps.json for the
+      #     tree it lists as absent (every entry, version line and notice). That comparison
+      #     reads only the two committed files, so it holds here although CI cannot build the
+      #     emsdk core. It is what catches a manifest edited without re-running codegen.
+      #     What it cannot see is whether that tree is the one a release build provisions
+      #     (`verified`, nothing absent) -- tool/build_web.sh's --require-verified checks that
+      #     against the real web/.
+      #   * The regeneration that follows is a strictly smaller artifact (upstream entries
+      #     only), so `git diff --exit-code` against the committed one would always fail
+      #     here. --ci-artifact asserts that smaller shape explicitly instead:
       #     exactly the origin:in-tree entries must be absent, and the status must be the one
       #     that partially provisioned tree earns (`partially_provisioned`, not `verified` --
       #     `verified` means every provisioned_root entry is present, which CI cannot reach),
@@ -476,6 +486,7 @@ jobs:
       - name: Verify web license disclosure (build_runner)
         shell: bash
         run: |
+          dart run tool/check_web_pins.dart --licenses --require-current
           dart run build_runner build --force-jit --build-filter "assets/web_license_info.json"
           dart run tool/check_web_pins.dart --licenses --ci-artifact
           git checkout -- assets
@@ -541,7 +552,8 @@ jobs:
       # NOT tool/build_web.sh: that wrapper passes --require-verified, and a CI
       # tree can never reach `verified` -- the origin:in-tree recognition core is
       # built by emsdk and is legitimately absent here (see flutter-static). The
-      # wrapper's other job, --pwa-strategy=none, is passed explicitly instead, so
+      # wrapper's other flags are passed explicitly instead: --no-web-resources-cdn
+      # (CanvasKit from the bundle, not www.gstatic.com), and --pwa-strategy=none, so
       # the unreferenced flutter_service_worker.js is emitted with an empty body; a Flutter service
       # worker at scope "/" would replay responses without coi-serviceworker.js's
       # COOP/COEP headers and kill cross-origin isolation (and SharedArrayBuffer).
@@ -560,7 +572,7 @@ jobs:
       # "Check wasm source drift" gate in the native job, which catches the failure
       # mode that actually recurs (a pipeline source nobody added to build.sh).
       - name: Flutter web release build
-        run: flutter build web --release --pwa-strategy=none
+        run: flutter build web --release --pwa-strategy=none --no-web-resources-cdn
 
   browser-tests:
     name: Browser tests
@@ -651,3 +663,56 @@ jobs:
         run: |
           files="$(dart tool/test_selection.dart browser)"
           dart test --platform chrome $files
+
+  # The record-sharing Worker (server/): its suite runs the real Worker entry in workerd through
+  # Miniflare against a local D1, so it needs neither Flutter nor the wasm build. Gated by the
+  # aggregate "Flutter unit/widget tests" above rather than as a required context of its own.
+  # Node 22 is the version the flutter-web job uses; wrangler 4.113.0 requires >= 22.
+  server-tests:
+    name: Sharing server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Exactly the versions in server/package-lock.json. --no-audit: no audit request is sent to
+      # the registry.
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run tests
+        run: npm test
+
+  # The OGP image function (og/, deployed to Vercel): its suite drives the handler with real requests
+  # against a local upstream and renders real PNGs (through sharp, which @vercel/og installs as an
+  # optional dependency), so it needs neither Flutter nor the wasm build. Gated by the aggregate "Flutter unit/widget tests" like server-tests.
+  og-tests:
+    name: OGP image function tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: og
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Exactly the versions in og/package-lock.json. --no-audit: no audit request is sent to the
+      # registry.
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run tests
+        run: npm test

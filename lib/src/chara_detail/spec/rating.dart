@@ -14,6 +14,7 @@ import '/src/chara_detail/spec/loader.dart';
 import '/src/chara_detail/spec/parser.dart';
 import '/src/chara_detail/storage.dart';
 import '/src/core/providers.dart';
+import '/src/core/storage/long_read_registry.dart';
 import '/src/core/utils.dart';
 import '/src/gui/chara_detail/column_spec_dialog.dart';
 import '/src/gui/chara_detail/common.dart';
@@ -66,6 +67,23 @@ bool commitStorageChange(void Function() change) {
   }
 }
 
+/// Whether a delete holds the record [recordId] now (in either store), announcing the refusal of a rating or memo
+/// save where it does. A save is refused before it touches its controller: once the delete's claim holds the record,
+/// the cleanup that follows the erase removes every cell of it, so a value saved then would be accepted only to be
+/// erased without anyone approving that — by a sync round's delete or by the user's own.
+bool cellSaveRefusedWhileDeleting(RefBase ref, String recordId) {
+  final info = ref.read(pathInfoProvider);
+  final holder = ref.read(longReadRegistryProvider.notifier).heldBy([
+    for (final source in RecordSource.values) recordDirOfId(info, source, recordId),
+  ], disregarding: {...LongReadKind.values}..remove(LongReadKind.delete));
+  if (holder == null) return false;
+  announceLongReadNotStarted(
+    LongReadNotStartedException.busy(holder),
+    operation: "Saving a rating or memo of the record $recordId",
+  );
+  return true;
+}
+
 /// Persists [rating] for [recordId], announcing a refusal. Answers whether it was saved.
 ///
 /// [notify] is what separates the two ways a rating is entered: a drag on a cell
@@ -79,15 +97,25 @@ bool saveRating(
   required double rating,
   required bool notify,
 }) {
+  if (cellSaveRefusedWhileDeleting(ref, recordId)) return false;
   final controller = ref.read(charaDetailRecordRatingProvider(storageKey).notifier);
   return commitStorageChange(() {
-    if (notify) {
-      controller.updateRating(recordId, rating);
-    } else {
-      controller.updateWithoutNotify(recordId, rating);
+    final changed = notify
+        ? controller.updateRating(recordId, rating)
+        : controller.updateWithoutNotify(recordId, rating);
+    if (changed) {
+      controller.save();
     }
-    controller.save();
   });
+}
+
+/// Waits for a storage's [load] to finish, so a removal is applied to what it holds.
+///
+/// A failed load is left for the mutator to refuse ([commitStorageChange]).
+Future<void> settleStorageLoad(Future<Object?> load) async {
+  try {
+    await load;
+  } catch (_) {}
 }
 
 final ratingFormatter = NumberFormat("0.0");
@@ -551,24 +579,30 @@ class _NotationSelector extends ConsumerStatefulWidget {
   ConsumerState<ConsumerStatefulWidget> createState() => _NotationSelectorState();
 }
 
-class _NotationSelectorState extends ConsumerState<_NotationSelector> {
-  late String title;
+class _NotationSelectorState extends ConsumerState<_NotationSelector> with StorageColumnTitle<_NotationSelector> {
   late final VoidCallback _commitTitle;
+
+  @override
+  String get titleSpecId => widget.specId;
 
   @override
   void initState() {
     super.initState();
-    final spec = _clonedSpecProvider.read(ref, widget.specId);
-    title = spec.title;
+    initShownTitle();
     _commitTitle = () {
+      final title = titleText;
       _clonedSpecProvider.update(ref, widget.specId, (spec) {
         return spec.copyWith(title: title);
       });
+      if (!titleEdited) {
+        return;
+      }
 
       final ratingController = ref.read(charaDetailRecordRatingProvider(widget.storageKey).notifier);
       commitStorageChange(() {
-        ratingController.updateTitle(title);
-        ratingController.save();
+        if (ratingController.updateTitle(title)) {
+          ratingController.save();
+        }
       });
 
       final ratingStorageController = ref.read(charaDetailRecordRatingStorageDataProvider.notifier);
@@ -589,6 +623,7 @@ class _NotationSelectorState extends ConsumerState<_NotationSelector> {
 
   @override
   Widget build(BuildContext context) {
+    followShownTitle();
     return FormGroup(
       title: Text("$tr_common.notation.label".tr()),
       description: Text("$tr_common.notation.description".tr()),
@@ -597,10 +632,11 @@ class _NotationSelectorState extends ConsumerState<_NotationSelector> {
           title: Text("$tr_common.notation.title.label".tr()),
           description: Text("$tr_common.notation.title.description".tr()),
           trailing: DenseTextField(
-            initialText: title,
+            key: ValueKey(shownTitle),
+            initialText: titleText,
             minWidth: 140,
             onChanged: (value) {
-              title = value;
+              titleText = value;
             },
           ),
         ),
@@ -626,16 +662,18 @@ class _StorageController extends ConsumerWidget {
         TextButton(
           onPressed: () {},
           onLongPress: () async {
+            final provider = charaDetailRecordRatingProvider(storageKey);
+            final listed = await listedRecordIds(ref.base);
+            await settleStorageLoad(ref.read(provider.future));
+            if (!commitStorageChange(() => ref.read(provider.notifier).remove(listed))) {
+              return;
+            }
+
             final ratingStorageController = ref.read(charaDetailRecordRatingStorageDataProvider.notifier);
             ratingStorageController.update((state) {
               state.removeWhere((e) => e.key == storageKey);
               return [...state];
             });
-
-            final storageFile = ref.read(pathInfoProvider).charaDetailRatingDir.filePath("$storageKey.json");
-            if (await storageFile.exists()) {
-              await storageFile.deleteWithCheck();
-            }
 
             ref.read(currentColumnSpecsLoaderProvider.notifier).removeIfExists(specId);
             CardDialog.dismiss(ref.base);

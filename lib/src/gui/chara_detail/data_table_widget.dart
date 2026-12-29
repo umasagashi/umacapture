@@ -28,6 +28,7 @@ import '/src/gui/chara_detail/column_spec_tag_widget.dart';
 import '/src/gui/chara_detail/delete_record_dialog.dart';
 import '/src/gui/chara_detail/export_button.dart';
 import '/src/gui/chara_detail/preview_dialog.dart';
+import '/src/gui/chara_detail/share_record_dialog.dart';
 import '/src/gui/chara_detail/regenerate_record_dialog.dart';
 import '/src/gui/chara_detail/report_record_dialog.dart';
 import '/src/gui/chara_detail/side_preview.dart';
@@ -270,11 +271,22 @@ class _CharaDetailDataTableWidgetState extends ConsumerState<_CharaDetailDataTab
     return true;
   }
 
-  /// Consumes a pending focus request (set when the capture screen navigates here on a duplicate),
-  /// resetting it to null once handled so it fires once and does not re-focus on later rebuilds.
+  /// Consumes a pending focus request, resetting it to null once handled so it fires once and does not re-focus on
+  /// later rebuilds.
+  ///
+  /// The request names the record set its record lives in; [requestRecordFocus] switched the table to it when it was
+  /// made, and the user may have switched away since, or an operation moved the record ([relocateRecordFocus]). It is
+  /// acted on only against a grid whose rows are of that set, so it cannot be spent on another set's rows: until they
+  /// are on the grid it stays pending, and [_reconcile] asks again when they are.
   void _consumeFocusRequest() {
-    final id = ref.read(charaDetailFocusRecordProvider);
-    if (id != null && _focusRecord(id)) {
+    final request = ref.read(charaDetailFocusRecordProvider);
+    if (request == null) {
+      return;
+    }
+    if (_appliedGrid?.source != request.source) {
+      return;
+    }
+    if (_focusRecord(request.recordId)) {
       ref.read(charaDetailFocusRecordProvider.notifier).set(null);
     }
   }
@@ -330,8 +342,10 @@ class _CharaDetailDataTableWidgetState extends ConsumerState<_CharaDetailDataTab
     final theme = Theme.of(context);
     final source = ref.read(recordSourceProvider);
     final pathInfo = ref.read(pathInfoProvider);
-    // While selecting rows (to archive or export), actions that rebuild the
-    // table (and would drop the in-progress selection) are disabled.
+    // While selecting rows (for a bulk delete or a CSV export), actions that
+    // rebuild the table (and would drop the in-progress selection) are disabled:
+    // pinning, archiving, deleting, and sharing or unsharing (the share column
+    // shows the share state, so a change to it rebuilds the table).
     final selecting = ref.read(selectionModeProvider) != null;
     // Re-recognition is disabled while a video import runs, on exactly the predicate the capture
     // button is gated on, so the two halves of import mutual exclusion cannot drift. A batch started
@@ -434,6 +448,16 @@ class _CharaDetailDataTableWidgetState extends ConsumerState<_CharaDetailDataTab
                 label: Text("$tr_chara_detail.context_menu.open_in_explorer".tr(), style: style),
               ),
           ],
+        ),
+        // Share group: sharing, or the shared page, its URL and unsharing it.
+        recordShareMenu(
+          ref,
+          record: record,
+          source: source,
+          constraints: constraints,
+          style: style,
+          selecting: selecting,
+          disabledStyle: disabledStyle,
         ),
         // Destructive record actions, set off by a divider: archive (active-only;
         // archived records cannot be archived again) then delete (both sources).
@@ -839,6 +863,8 @@ class _CharaDetailDataTableWidgetState extends ConsumerState<_CharaDetailDataTab
     // repaint so rowWrapper's O(1) lookup matches what the renderer draws.
     _indexPinnedRows();
     stateManager.notifyListeners();
+    // A focus request that waited for this set's rows is served now that they are on the grid.
+    _consumeFocusRequest();
   }
 
   @override
@@ -855,7 +881,7 @@ class _CharaDetailDataTableWidgetState extends ConsumerState<_CharaDetailDataTab
     final grid = ref.watch(currentGridProvider);
     // Drives the per-row overlay's color/label so a checked row reads as either
     // "archive" or "export". Non-null whenever the checkbox column is present.
-    final purpose = ref.watch(selectionModeProvider);
+    final purpose = ref.watch(selectionModeProvider)?.purpose;
     // Watched rather than listened to: the rebuild hands TrinaGrid a new
     // configuration, which its didUpdateWidget applies to the live stateManager.
     final strongRowBorders = ref.watch(charaDetailStrongRowBordersProvider);
@@ -1453,6 +1479,13 @@ extension _SelectionPurposeStyle on SelectionPurpose {
       rowLabelKey: "$tr_chara_detail.delete_record.row_overlay",
       actionLabelKey: "$tr_chara_detail.delete_record.overlay.delete",
     ),
+    SelectionPurpose.share => (
+      color: theme.colorScheme.tertiary,
+      onColor: theme.colorScheme.onTertiary,
+      icon: Symbols.public_rounded,
+      rowLabelKey: "$tr_chara_detail.share_record.row_overlay",
+      actionLabelKey: "$tr_chara_detail.share_record.overlay.share",
+    ),
   };
 }
 
@@ -1542,7 +1575,7 @@ class TopControlsLayer extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
-    final purpose = ref.watch(selectionModeProvider);
+    final purpose = ref.watch(selectionModeProvider)?.purpose;
     final selectedCount = ref.watch(selectedRecordIdsProvider).length;
     return Stack(
       children: [
@@ -1579,7 +1612,7 @@ class TopControlsLayer extends ConsumerWidget {
                           OutlinedButton.icon(
                             icon: const Icon(Symbols.cancel_rounded, size: 20),
                             label: Text("$tr_chara_detail.archive_records.cancel.label".tr()),
-                            onPressed: () => exitSelection(ref),
+                            onPressed: () => exitSelection(ref.base),
                           ),
                         ],
                       ),
@@ -1620,6 +1653,8 @@ class _SelectionConfirmButton extends ConsumerWidget {
                   ExportRecordDialog.show(ref.base, recordIds: recordIds);
                 case SelectionPurpose.delete:
                   BulkDeleteRecordDialog.show(ref.base, recordIds: recordIds, source: ref.read(recordSourceProvider));
+                case SelectionPurpose.share:
+                  BulkShareRecordDialog.show(ref.base, recordIds: recordIds, source: ref.read(recordSourceProvider));
               }
             },
     );

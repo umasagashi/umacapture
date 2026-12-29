@@ -247,13 +247,27 @@ SEMANTICS = """
 """
 
 
+def tab_named(name):
+    """The navigation destination called `name`, wherever it sits and however many tabs there are: Flutter
+    words a destination "<name>\\nタブ: <index>/<count>". A node that holds several of them does not match."""
+    return re.compile(re.escape(name) + r"\nタブ: \d+/\d+")
+
+
+def matches(node, needle):
+    """A str needle is a substring of the node's label or text; a compiled pattern must match one of them whole."""
+    label, text = node.get("label") or "", node.get("text") or ""
+    if isinstance(needle, re.Pattern):
+        return any(needle.fullmatch(s) for s in (label, text))
+    return needle in label + " | " + text
+
+
 def find(cdp, needle, role=None):
     try:
         # The page's main thread can be busy for tens of seconds (zip extraction, decode setup).
         nodes = json.loads(cdp.evaluate(SEMANTICS, timeout=180.0))
     except TimeoutError:
         return None
-    hits = [n for n in nodes if needle in ((n.get("label") or "") + " | " + (n.get("text") or ""))
+    hits = [n for n in nodes if matches(n, needle)
             and n["w"] > 0 and n["h"] > 0 and (role is None or n.get("role") == role)]
     hits.sort(key=lambda n: n["w"] * n["h"])
     return hits[0] if hits else None
@@ -576,8 +590,8 @@ def main():
             cdp.poll(1.0)
         print("MODULE-DIALOG-CLOSED", find(cdp, "認識モジュールの手動更新") is None, flush=True)
         cdp.poll(3.0)
-        # At this window width the app shows a navigation rail (no drawer); the capture tab is 2/5.
-        click_text(cdp, "キャプチャ\nタブ: 2/5")
+        # At this window width the app shows a navigation rail (no drawer).
+        click_text(cdp, tab_named("キャプチャ"))
         cdp.poll(3.0)
         start = time.time()
         if args.mode == "import":

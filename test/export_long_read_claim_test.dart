@@ -35,6 +35,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_symbols_icons/symbols.dart';
+import 'package:umacapture/src/chara_detail/record_sync.dart' show syncOnProvider;
 import 'package:umacapture/src/chara_detail/chara_detail_record.dart';
 import 'package:umacapture/src/chara_detail/exporter.dart';
 import 'package:umacapture/src/chara_detail/spec/loader.dart';
@@ -87,7 +88,11 @@ mixin _FakeRecordStore on CharaDetailRecordMutator {
       deleteAllAsync([id], effects: effects);
 
   @override
-  Future<RecordDeleteResult> deleteAllAsync(Iterable<String> ids, {required RecordWriteEffects effects}) async {
+  Future<RecordDeleteResult> deleteAllAsync(
+    Iterable<String> ids, {
+    required RecordWriteEffects effects,
+    Future<bool> Function(String id)? onlyIf,
+  }) async {
     final idSet = ids.toSet();
     deleteAllCalls.add(idSet);
     _held.removeAll(idSet);
@@ -176,6 +181,7 @@ ProviderContainer _container(
   final output = File('${_tempRoot.path}/export.zip');
   final container = ProviderContainer(
     overrides: [
+      syncOnProvider.overrideWithValue(false),
       pathInfoProvider.overrideWithValue(_layout),
       pathInfoLoader.overrideWith((ref) async => _layout),
       pathLayoutLoader.overrideWith((ref) async => _layout),

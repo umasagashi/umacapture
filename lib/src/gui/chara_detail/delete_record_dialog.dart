@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '/src/chara_detail/record_sync.dart' show syncOnProvider;
+import '/src/chara_detail/record_sync_edits.dart';
 import '/src/chara_detail/storage.dart';
 import '/src/core/providers.dart';
 import '/src/core/storage/long_read_registry.dart';
@@ -35,6 +37,11 @@ RecordWriteEffects recordDeleteDialogEffects(RefBase base) => RecordWriteEffects
 
 // ignore: constant_identifier_names
 const tr_delete_record = "pages.chara_detail.delete_record";
+
+/// The caution [description] of a delete confirmation, and where sync is on, that the delete reaches the devices the
+/// account syncs with.
+String deleteCaution(WidgetRef ref, String description) =>
+    [description, if (ref.watch(syncOnProvider)) "$tr_delete_record.synced".tr()].join('\n');
 
 /// Whether deleting the records [recordIds] names would collide with a zip that
 /// is already reading the same folders.
@@ -112,10 +119,14 @@ class BulkDeleteRecordDialog extends ConsumerStatefulWidget {
   final List<String> recordIds;
   final RecordSource source;
 
-  const BulkDeleteRecordDialog({super.key, required this.recordIds, required this.source});
+  /// The selection [recordIds] were checked in, read as the dialog is shown ([SelectionConfirmation]).
+  final Selection? selection;
+
+  const BulkDeleteRecordDialog({super.key, required this.recordIds, required this.source, required this.selection});
 
   static void show(RefBase ref, {required List<String> recordIds, required RecordSource source}) {
-    CardDialog.show(ref, (_) => BulkDeleteRecordDialog(recordIds: recordIds, source: source));
+    final selection = ref.read(selectionModeProvider);
+    CardDialog.show(ref, (_) => BulkDeleteRecordDialog(recordIds: recordIds, source: source, selection: selection));
   }
 
   @override
@@ -126,6 +137,8 @@ class _BulkDeleteRecordDialogState extends ConsumerState<BulkDeleteRecordDialog>
   // Whether this dialog's delete is still running. See [_confirm] for why the
   // dialog has to carry it.
   bool _deleting = false;
+
+  late final _selection = SelectionConfirmation(widget.selection);
 
   /// Deletes the checked records, then closes this dialog.
   ///
@@ -157,19 +170,27 @@ class _BulkDeleteRecordDialogState extends ConsumerState<BulkDeleteRecordDialog>
   /// whole batch away before anything is removed: the question this dialog asked
   /// is still open, so it stays and [build] says why.
   Future<void> _confirm() async {
+    // The rows are on their way out; leave selection mode now so the checkbox
+    // column disappears and stale checks are dropped even when the delete fails
+    // or the dialog is closed before it finishes.
+    if (!_selection.takeOver(ref)) {
+      return;
+    }
     final storage = recordStorageFor(ref, widget.source);
     final effects = recordDeleteDialogEffects(ref.read(containerRefProvider));
+    final edits = ref.read(syncLocalEditsProvider.notifier);
     final dialogs = ref.read(dialogBuilderProvider.notifier);
     final token = dialogs.currentToken;
     setState(() => _deleting = true);
     dialogs.setBarrierDismissible(token, barrierDismissible: false);
-    // The rows are on their way out; leave selection mode now so the checkbox
-    // column disappears and stale checks are dropped even when the delete fails
-    // or the dialog is closed before it finishes.
-    exitSelection(ref);
     var notStarted = false;
     try {
-      await storage.deleteAllAsync(widget.recordIds, effects: effects);
+      final deleted = await storage.deleteAllAsync(widget.recordIds, effects: effects);
+      // A delete the user made is an edit of what sync carries; a round of sync
+      // deletes through the store, not here.
+      if (deleted.succeeded.isNotEmpty) {
+        edits.edited();
+      }
     } on LongReadNotStartedException catch (exception) {
       // Nothing was removed: the question this dialog asked is still open, so it
       // stays up and says why, and [build]'s refusal takes over from here. An
@@ -228,6 +249,12 @@ class _BulkDeleteRecordDialogState extends ConsumerState<BulkDeleteRecordDialog>
         layout != null &&
         recordDeleteBlockedBy(pathInfo: layout, source: widget.source, recordIds: widget.recordIds, claims: claims) !=
             null;
+    // An ended selection first: waiting does not bring it back, whereas a long read ends on its own.
+    final refusal = _selection.withdrawn(ref)
+        ? selectionEndedMessage()
+        : awaitingExtraction
+        ? longReadBusyMessage()
+        : null;
     return BulkConfirmDialog(
       dismissRef: ref.base,
       dialogTitle: "$tr_delete_record.bulk.title".tr(),
@@ -242,21 +269,21 @@ class _BulkDeleteRecordDialogState extends ConsumerState<BulkDeleteRecordDialog>
       // taken the whole screen to ask a question this one cannot be answered.
       bodyExtras: [
         Center(
-          child: switch ((_deleting, awaitingExtraction)) {
+          child: switch ((_deleting, refusal)) {
             (true, _) => const CircularProgressIndicator(),
-            (false, true) => NoteCard(description: Text(longReadBusyMessage())),
-            (false, false) => WarningCard(message: "$tr_delete_record.bulk.description".tr()),
+            (false, final String refusal) => NoteCard(description: Text(refusal)),
+            (false, null) => WarningCard(message: deleteCaution(ref, "$tr_delete_record.bulk.description".tr())),
           },
         ),
       ],
       cancelLabel: "$tr_delete_record.bulk.cancel_button.label".tr(),
       cancelTooltip: "$tr_delete_record.bulk.cancel_button.tooltip".tr(),
       confirmLabel: "$tr_delete_record.bulk.ok_button.label".tr(),
-      confirmTooltip: awaitingExtraction ? longReadBusyMessage() : "$tr_delete_record.bulk.ok_button.tooltip".tr(),
+      confirmTooltip: refusal ?? "$tr_delete_record.bulk.ok_button.tooltip".tr(),
       confirmIcon: Symbols.delete_rounded,
       destructive: true,
       onConfirm: () => unawaited(_confirm()),
-      confirmEnabled: !_deleting && !awaitingExtraction,
+      confirmEnabled: !_deleting && refusal == null,
       // The other two of the three exits [_confirm] shuts while the delete runs;
       // the barrier is the third, and it is answered by the same flag so none of
       // them can be reinstated alone.
@@ -292,13 +319,18 @@ class _DeleteRecordDialogState extends ConsumerState<DeleteRecordDialog> {
   Future<void> _confirm() async {
     final storage = recordStorageFor(ref, widget.source);
     final effects = recordDeleteDialogEffects(ref.read(containerRefProvider));
+    final edits = ref.read(syncLocalEditsProvider.notifier);
     final dialogs = ref.read(dialogBuilderProvider.notifier);
     final token = dialogs.currentToken;
     setState(() => _deleting = true);
     dialogs.setBarrierDismissible(token, barrierDismissible: false);
     var notStarted = false;
     try {
-      await storage.deleteAsync(widget.recordId, effects: effects);
+      final deleted = await storage.deleteAsync(widget.recordId, effects: effects);
+      // An edit, as the bulk delete is.
+      if (deleted.succeeded.isNotEmpty) {
+        edits.edited();
+      }
     } on LongReadNotStartedException catch (exception) {
       notStarted = exception.heldBy != null;
       announceLongReadNotStarted(exception, operation: 'A record delete');
@@ -372,7 +404,7 @@ class _DeleteRecordDialogState extends ConsumerState<DeleteRecordDialog> {
               else if (awaitingExtraction)
                 NoteCard(description: Text(longReadBusyMessage()))
               else
-                WarningCard(message: "$tr_delete_record.dialog.description".tr()),
+                WarningCard(message: deleteCaution(ref, "$tr_delete_record.dialog.description".tr())),
             ],
           ),
         ),

@@ -56,11 +56,26 @@ lib/*.g.dart
 # its log output is not). The integration test writes to a temp file instead.
 /tool/addon_test/echo_log.txt
 
-# Cloudflare R2 setup credentials (real token/account id; scripts are tracked,
+# Cloudflare credentials (real token/account id; scripts are tracked,
 # the secrets file is not). Copy tool/cloudflare/.env.example to .env.
 /tool/cloudflare/.env
+# wrangler's local state and bundling scratch (`wrangler dev`, `wrangler deploy --dry-run`),
+# written next to the config and in the working directory. tool/cloudflare/deploy_web.sh
+# refuses a dirty tree, so these must not show up as untracked files.
+.wrangler/
 # Pointer/alias backups written by tool/cloudflare/publish_modules.sh.
 /tool/cloudflare/.publish-backup/
+# The name tables each target's Worker bundled before Workers read them from D1 (game text): the
+# --baseline of tool/cloudflare/load_share_tables.py for the first load into an empty D1.
+/tool/cloudflare/.deploy-backup/
+# The sharing Worker's npm dependencies (pinned by server/package-lock.json, which is tracked).
+/server/node_modules/
+# The OGP image function's npm dependencies (pinned by og/package-lock.json, which is tracked) and
+# the Vercel CLI's local project state.
+/og/node_modules/
+/og/.vercel/
+# The Vercel token the OGP image function is deployed with (same convention as tool/cloudflare/.env).
+/tool/vercel/.env
 
 # FVM
 .fvm/
@@ -89,3 +104,12 @@ coverage/
 # locally, they are never committed. The coi-serviceworker shim in web/ is a
 # tracked third-party vendored file and is intentionally NOT ignored here.
 /web/wasm/
+
+# M PLUS Rounded 1c, the public pages' font, and Noto Sans JP (about 16 MB together), served
+# from web/ like the wasm runtime. The OGP image function fetches all three files from the origin: M PLUS
+# for its text, Noto Sans JP for the characters M PLUS lacks.
+# The public pages read woff2 subsets of
+# M PLUS that tool/cloudflare/deploy_web.sh cuts out of it into build/web/site/fonts/.
+# Pinned in tool/web_deps.json (provisioned_roots) and placed by tool/fetch_web_deps.py, so the
+# web build stops when they are missing instead of shipping without them.
+/web/og/fonts/

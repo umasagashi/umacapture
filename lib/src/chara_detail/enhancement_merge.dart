@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -7,9 +8,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '/src/chara_detail/chara_detail_record.dart';
 import '/src/chara_detail/factor_enhancement.dart';
 import '/src/chara_detail/inheritance.dart';
+import '/src/chara_detail/record_archive_state.dart';
+import '/src/chara_detail/record_binding.dart';
+import '/src/chara_detail/record_body.dart';
+import '/src/chara_detail/record_notes.dart';
+import '/src/chara_detail/record_operation.dart';
+import '/src/chara_detail/record_sync_edits.dart';
+import '/src/chara_detail/record_sync_list.dart';
+import '/src/chara_detail/record_sync_merge.dart';
 import '/src/chara_detail/spec/loader.dart';
 import '/src/chara_detail/storage.dart';
-import '/src/core/app_logger.dart';
+import '/src/chara_detail/value_write_time.dart';
 import '/src/core/fs/journal_entry_count.dart';
 import '/src/core/fs/record_id_safety.dart';
 import '/src/core/fs/record_mutation_lock.dart';
@@ -21,6 +30,7 @@ import '/src/core/platform_controller.dart';
 import '/src/core/providers.dart';
 import '/src/core/storage/long_read_registry.dart';
 import '/src/core/storage/record_write_effects.dart';
+import '/src/core/utils.dart';
 import '/src/gui/toast.dart';
 
 /// How a merge attempt ended.
@@ -54,7 +64,8 @@ enum EnhancementMergeOutcome {
   /// under it. Only an imported or hand-made store can hold such an id.
   refusedUnsupportedId,
 
-  /// A file the merge has to read before it decides — today the merge marker —
+  /// A file the merge has to read before it decides — the absorbed ids, the
+  /// merges in progress, the archive notes, the metadata files —
   /// is there and could not be used.
   refusedStorageUnreadable,
 
@@ -221,14 +232,15 @@ final class EnhancementMergeFrame {
       }
     }
     final activeStore = _ref.read(charaDetailRecordStorageLoaderProvider.notifier);
-    if (activeStore.hasPendingRecords) {
+    final archiveStore = _ref.read(charaDetailArchiveStorageLoaderProvider.notifier);
+    if (activeStore.hasPendingRecords || archiveStore.hasPendingRecords) {
       // The rewrite writes whole `record.json` files from memory, and while a
-      // regeneration buffer is unpublished the records memory serves are not the
-      // ones the store's own state holds.
-      logger.i('Refusing a merge: the active store holds an unpublished regeneration buffer.');
+      // buffer is unpublished (a regeneration batch, a sync round's binding stage)
+      // the records memory serves are not the ones the store's own state holds.
+      logger.i('Refusing a merge: a record store holds an unpublished buffer.');
       return true;
     }
-    if (activeStore.isIncomplete || _ref.read(charaDetailArchiveStorageLoaderProvider.notifier).isIncomplete) {
+    if (activeStore.isIncomplete || archiveStore.isIncomplete) {
       logger.i('Refusing a merge: a record store could not open every record its last scan found.');
       return true;
     }
@@ -257,100 +269,81 @@ final class EnhancementMergeFrame {
 /// The merge frame, over the container's own providers.
 final enhancementMergeFrameProvider = Provider<EnhancementMergeFrame>((ref) => EnhancementMergeFrame(ref));
 
-/// File name of the merge marker beside a survivor's `record.json`: the ids the
-/// record has absorbed, and the metadata defaults of the merge that published it.
+/// File name of the merges this device started into a record and has not finished, beside the survivor's
+/// `record.json`.
 ///
-/// Published by the same journal transaction that makes the record the survivor
-/// of a merge, so it exists exactly when that survivor does: a publication that
-/// is restored or discarded takes it with the content it would have described.
-/// Nothing that reads a record reads it — the loader opens `record.json` and
-/// nothing else, and the native re-recognizer rewrites named files — so it is a
-/// fact about the record without being part of the record.
+/// One entry per retired id, holding the relation the merge resolved its memo and rating defaults from
+/// ([EnhancementMergeChoices.valueFor]'s `route`, `identical`, `contentFromOlder` and `enhancedIsOlder`). After the
+/// publication the older id holds the retired record's content, so a re-run reads the pair as identical and fixed to
+/// the older side, and may be opened from the other screen; only this file still says which side the survivor's
+/// content came from and which route the defaults follow — and that the retired copy beside the survivor is the
+/// leftover of this merge, whose tree may be a fragment.
 ///
-/// The marker also carries the relation the publishing merge resolved its memo
-/// and rating defaults from ([EnhancementMergeChoices.valueFor]'s `route`,
-/// `identical`, `contentFromOlder` and `enhancedIsOlder`), under the id it
-/// retired. After the publication the older id holds the retired record's
-/// content, so a re-run of an unfinished merge reads the pair as identical and
-/// fixed to the older side, and may be opened from the other screen; only this
-/// file still says which side the survivor's content came from and which route
-/// the defaults follow.
-const mergedIdsFileName = 'merged_ids.json';
+/// Published by the same journal transaction as the survivor, and an entry is removed only once its retired record is
+/// gone, so a record reads as unsettled ([isRecordMergeSettled]) from the publication until the merge is finished. A
+/// merge that stops after its retired record stopped being one — the record went to quarantine, or its directory went
+/// and the entry's removal did not land — leaves an entry naming a record that is not there; it protects nothing, it
+/// does not make the record unsettled, and the next merge that publishes into the record drops it.
+/// Only this device holds it: no export packs it and nothing carries it to another device.
+const mergesInProgressFileName = 'merges_in_progress.json';
 
-/// What [readMergedIds] reads: the absorbed ids, and the metadata defaults of the
-/// merge that retired `retiredId`, `null` when the marker carries none.
-typedef MergedIds = ({
-  List<String> ids,
-  ({String retiredId, EnhancementMergeRoute route, bool identical, bool contentFromOlder, bool enhancedIsOlder})?
-  metadataDefaults,
-});
+/// What a merge in progress resolves its memo and rating defaults from.
+typedef MergeDefaults = ({EnhancementMergeRoute route, bool identical, bool contentFromOlder, bool enhancedIsOlder});
 
-/// The merge marker of [recordDir]'s record, `null` when the file is there and
-/// cannot be used.
+/// The merges in progress into [recordDir]'s record, by retired id; `null` when the file is there and cannot be used.
 ///
-/// Absent is the empty list, because a record that has absorbed nothing and a
-/// record that has never been part of a merge are the same record. "There and
-/// unusable" is a third answer and not an empty list: it is the one state in
-/// which the merge must not decide anything, since the fact that would refuse a
-/// choice may be the fact it cannot read.
-///
-/// A bare list of ids is a marker without metadata defaults; a re-run over it
-/// resolves the defaults from the pair as it now reads.
-Future<MergedIds?> readMergedIds(DirectoryPath recordDir) async {
-  final file = recordDir.filePath(mergedIdsFileName);
+/// Absent is the empty map. "There and unusable" is a third answer, as [readMergedIds] gives one: the fact that would
+/// refuse publishing a leftover over the survivor may be the fact it cannot read.
+Future<Map<String, MergeDefaults>?> readMergesInProgress(DirectoryPath recordDir) =>
+    readMergesInProgressIn(OpenedDirectory.byPath(), recordDir);
+
+/// [readMergesInProgress] through a directory the caller has resolved already: [recordDir] itself, or one it lies
+/// beneath.
+Future<Map<String, MergeDefaults>?> readMergesInProgressIn(OpenedDirectory opened, DirectoryPath recordDir) async {
+  final file = recordDir.filePath(mergesInProgressFileName);
   try {
-    if (!await file.exists()) {
-      return (ids: const <String>[], metadataDefaults: null);
+    if (!await opened.exists(file)) {
+      return const {};
     }
-    final decoded = jsonDecode(await file.readAsString());
-    final ids = decoded is Map ? decoded['ids'] : decoded;
-    final defaults = decoded is Map ? decoded['metadata_defaults'] : null;
-    if (ids is! List || ids.any((entry) => entry is! String)) {
-      logger.w('The merge marker at ${file.path} is not a list of ids.');
+    final decoded = jsonDecode(await opened.readAsString(file));
+    if (decoded is! Map) {
+      logger.w('The merges in progress at ${file.path} are not a map of retired ids.');
       return null;
     }
-    if (defaults == null) {
-      return (ids: ids.cast<String>(), metadataDefaults: null);
-    }
-    final route = defaults is Map ? EnhancementMergeRoute.values.asNameMap()[defaults['route']] : null;
-    if (defaults is! Map ||
-        defaults['retired'] is! String ||
-        route == null ||
-        defaults['identical'] is! bool ||
-        defaults['content_from_older'] is! bool ||
-        defaults['enhanced_is_older'] is! bool) {
-      logger.w('The merge marker at ${file.path} carries metadata defaults it cannot use.');
-      return null;
-    }
-    return (
-      ids: ids.cast<String>(),
-      metadataDefaults: (
-        retiredId: defaults['retired'] as String,
+    final merges = <String, MergeDefaults>{};
+    for (final MapEntry(:key, :value) in decoded.entries) {
+      final route = value is Map ? EnhancementMergeRoute.values.asNameMap()[value['route']] : null;
+      if (key is! String ||
+          value is! Map ||
+          route == null ||
+          value['identical'] is! bool ||
+          value['content_from_older'] is! bool ||
+          value['enhanced_is_older'] is! bool) {
+        logger.w('The merges in progress at ${file.path} carry an entry they cannot use.');
+        return null;
+      }
+      merges[key] = (
         route: route,
-        identical: defaults['identical'] as bool,
-        contentFromOlder: defaults['content_from_older'] as bool,
-        enhancedIsOlder: defaults['enhanced_is_older'] as bool,
-      ),
-    );
+        identical: value['identical'] as bool,
+        contentFromOlder: value['content_from_older'] as bool,
+        enhancedIsOlder: value['enhanced_is_older'] as bool,
+      );
+    }
+    return merges;
   } catch (error, stackTrace) {
-    logger.w('Could not read the merge marker at ${file.path}.', error, stackTrace);
+    logger.w('Could not read the merges in progress at ${file.path}.', error, stackTrace);
     return null;
   }
 }
 
-/// [marker] as the bytes of a `merged_ids.json`: the ids sorted and
-/// de-duplicated, in the same 4-space-indent encoding every other file of a
-/// record directory carries.
-Uint8List mergedIdsBytes(MergedIds marker) {
-  final sorted = marker.ids.toSet().toList()..sort();
-  final defaults = marker.metadataDefaults;
+/// [merges] as the bytes of a `merges_in_progress.json`, keyed in order, in the 4-space-indent encoding.
+Uint8List mergesInProgressBytes(Map<String, MergeDefaults> merges) {
+  final entries = merges.entries.toList()..sort((a, b) => a.key.compareTo(b.key));
   return Uint8List.fromList(
     utf8.encode(
       const JsonEncoder.withIndent('    ').convert({
-        'ids': sorted,
-        if (defaults != null)
-          'metadata_defaults': {
-            'retired': defaults.retiredId,
+        for (final MapEntry(key: id, value: defaults) in entries)
+          id: {
             'route': defaults.route.name,
             'identical': defaults.identical,
             'content_from_older': defaults.contentFromOlder,
@@ -359,6 +352,36 @@ Uint8List mergedIdsBytes(MergedIds marker) {
       }),
     ),
   );
+}
+
+/// Whether no merge this device started into [recordDir]'s record is unfinished: none of its merges in progress names
+/// a retired id that is still a record ([isRecord]). A file that cannot be read is not settled: what it would say is
+/// unknown.
+Future<bool> isRecordMergeSettled(
+  DirectoryPath recordDir, {
+  required FutureOr<bool> Function(String id) isRecord,
+}) async => (await recordMergeWaiting(recordDir, isRecord: isRecord))?.isEmpty ?? false;
+
+/// The ids the merges this device started into [recordDir]'s record and has not finished hold back from a sync round,
+/// by its merges in progress ([syncMergeWaiting]): none where it is settled, null where the file cannot be read.
+Future<Set<String>?> recordMergeWaiting(
+  DirectoryPath recordDir, {
+  required FutureOr<bool> Function(String id) isRecord,
+}) => recordMergeWaitingIn(OpenedDirectory.byPath(), recordDir, isRecord: isRecord);
+
+/// [recordMergeWaiting] through a directory the caller has resolved already: [recordDir] itself, or one it lies
+/// beneath.
+Future<Set<String>?> recordMergeWaitingIn(
+  OpenedDirectory opened,
+  DirectoryPath recordDir, {
+  required FutureOr<bool> Function(String id) isRecord,
+}) async {
+  final retired = (await readMergesInProgressIn(opened, recordDir))?.keys;
+  final records = {
+    for (final id in retired ?? const <String>[])
+      if (await isRecord(id)) id,
+  };
+  return syncMergeWaiting(retired, isRecord: records.contains);
 }
 
 // ===========================================================================
@@ -507,12 +530,17 @@ _HeldRecord? _locate(List<CharaDetailRecordMergeSurface> stores, String id) {
 /// computed from a store view that may be several frames old, and the whole of
 /// what authorises replacing one record's content with another's — or recording
 /// that the two are not the same uma — is this relation. [relateRecords] decides
-/// it the same way the derivation did: an exact duplicate needs no factor table,
+/// the relation the derivation gives the pair, from the same `CharaIdentity.==`
+/// and the same split self factors: an exact duplicate needs no factor table,
 /// and any other pair is unrelated (a refusal, not a pass) while the table has
 /// not loaded.
 bool _stillTheSameCandidate(Ref ref, EnhancementCandidate candidate, CharaDetailRecord older, CharaDetailRecord newer) {
   final info = ref.read(factorInfoLoader).asData;
-  final relation = relateRecords(older, newer, info == null ? null : FactorClassifier.fromInfo(info.value));
+  final relation = relateRecords(
+    enhancementSubjectOf(older),
+    enhancementSubjectOf(newer),
+    info == null ? null : FactorClassifier.fromInfo(info.value),
+  );
   final enhanced = switch (relation) {
     EnhancementRelation.unrelated => null,
     EnhancementRelation.identical => null,
@@ -575,29 +603,156 @@ final class EnhancementDismissalStore {
     await info.charaDetailMetadataDir.create(recursive: true);
     await file.writeAsString(dismissedPairsJson({...current, candidate.pair}));
     _ref.invalidate(enhancementDismissedPairsProvider);
+    _ref.read(syncLocalEditsProvider.notifier).edited();
     return EnhancementDismissOutcome.dismissed;
   }
 }
 
 final enhancementDismissalStoreProvider = Provider<EnhancementDismissalStore>((ref) => EnhancementDismissalStore(ref));
 
+/// Removes what the deleted records [ids] left outside their directories: their entries, value and time, in every
+/// rating and memo file, and every dismissed pair naming one ([R4-1]). Nothing stands for them afterwards, so a record
+/// of one of those ids that comes back later — from a zip — starts with none of it.
+///
+/// The merge's procedure for the same files: the controllers' writes are flushed first, each file is read raw and
+/// written whole, and every owner of a file that can have been rewritten is dropped, so no controller saves its old map
+/// back over the removal. Runs under the exclusive root lock the merge and the dismissal writer take. A flush that
+/// reports a write which never landed, a file that cannot be read, or a lock that does not come leaves the files as
+/// they are, logged: the records are gone either way, and rewriting a map not known whole would lose the entries of
+/// records that are not.
+///
+/// Called by every delete of a whole record — the list's, and the storage view's of a record directory, a store or a
+/// record on the quarantine shelf — after the directory is gone, never before: a record whose directory survives keeps
+/// what it carries.
+///
+/// [info] is the layout the delete ran in, which its caller already holds.
+Future<void> forgetDeletedRecords(RefBase ref, PathInfo info, Set<String> ids) async {
+  if (ids.isEmpty) return;
+  try {
+    await ref
+        .read(enhancementRecoveryGateProvider)
+        .runForRoot(
+          info.storageDir,
+          (_) => _forgetDeletedRecordsLocked(ref, info, ids),
+          declaration: const LongReadDeclaration.none(
+            reason: 'a few small metadata files rewritten; a delete of them queues behind the root lock instead',
+          ),
+          reason: RootMaintenanceReason.readyToUse,
+          beforeMaintenance: const BeforeRootMaintenance.none(
+            reason: 'nothing is enumerated for removal, and the drain writes into no metadata directory',
+          ),
+        );
+  } on RecordMutationLockBusy catch (error, stackTrace) {
+    logger.e(
+      'The ratings, memos and dismissals of deleted records ${ids.join(', ')} stayed: the root lock was held.',
+      error,
+      stackTrace,
+    );
+  } on RecordMutationLockUnavailable catch (error, stackTrace) {
+    logger.e(
+      'The ratings, memos and dismissals of deleted records ${ids.join(', ')} stayed: no root lock to take.',
+      error,
+      stackTrace,
+    );
+  } catch (error, stackTrace) {
+    // A write that failed part way: the files written so far hold the removal, the rest still hold the ids.
+    logger.e(
+      'The ratings, memos and dismissals of deleted records ${ids.join(', ')} were not all removed.',
+      error,
+      stackTrace,
+    );
+  }
+}
+
+Future<void> _forgetDeletedRecordsLocked(RefBase ref, PathInfo info, Set<String> ids) async {
+  if (!await flushMetadataWrites()) {
+    logger.e('The ratings and memos of deleted records ${ids.join(', ')} stayed: a metadata write did not land.');
+    return;
+  }
+  final ratingFiles = await _readMetadataKeyFiles(info.charaDetailRatingDir, RatingDataMapper.fromJson);
+  final memoFiles = await _readMetadataKeyFiles(info.charaDetailMemoDir, MemoDataMapper.fromJson);
+  final dismissed = await readDismissedPairs(info.charaDetailEnhancementDismissedFile);
+  if (ratingFiles == null || memoFiles == null || dismissed == null) {
+    logger.e('The ratings, memos and dismissals of deleted records ${ids.join(', ')} stayed: a file cannot be read.');
+    return;
+  }
+  final columns = [
+    for (final file in ratingFiles) (column: syncColumnOf('rating', file.key), file: file),
+    for (final file in memoFiles) (column: syncColumnOf('memo', file.key), file: file),
+  ];
+  // An entry of either map is a cell: a value with no time, or a time with no value, goes with the record all the same.
+  final kept = syncForget(
+    cells: {
+      for (final (:column, :file) in columns)
+        for (final id in {...file.data.keys, ...file.writtenAt.keys}) (column, id): null,
+    },
+    pairs: {for (final pair in dismissed) syncPairOf(pair.first, pair.second)},
+    ids: ids,
+  );
+  try {
+    for (final (:column, :file) in columns) {
+      bool keeps(String id, _) => kept.cells.containsKey((column, id));
+      final next = Map.of(file.data)..removeWhere((id, value) => !keeps(id, value));
+      final nextWrittenAt = Map.of(file.writtenAt)..removeWhere((id, value) => !keeps(id, value));
+      if (next.length == file.data.length && nextWrittenAt.length == file.writtenAt.length) continue;
+      await file.file.writeAsString(file.withData(next, nextWrittenAt));
+    }
+    final keptPairs = [
+      for (final pair in dismissed)
+        if (kept.pairs.contains(syncPairOf(pair.first, pair.second))) pair,
+    ];
+    if (keptPairs.length != dismissed.length) {
+      await info.charaDetailEnhancementDismissedFile.writeAsString(dismissedPairsJson(keptPairs));
+    }
+  } finally {
+    for (final file in ratingFiles) {
+      ref.invalidate(charaDetailRecordRatingProvider(file.key));
+    }
+    for (final file in memoFiles) {
+      ref.invalidate(charaDetailRecordMemoProvider(file.key));
+    }
+    ref.invalidate(charaDetailRecordRatingStorageDataLoader);
+    ref.invalidate(charaDetailRecordMemoStorageDataLoader);
+    ref.invalidate(enhancementDismissedPairsProvider);
+  }
+}
+
+/// What both stores and the dismissal set give the candidate derivation.
+///
+/// The stores are read through [settledRecordStoresProvider], so a publication
+/// that reads both stores again is seen once both have been read, never with
+/// one store new and the other stale. Worked out again whenever that view or
+/// the dismissal set publishes, and
+/// handed on only when it differs ([EnhancementCandidateSource]'s equality): a
+/// publication that changes no subject — a binding, the inheritance links, the
+/// dismissed pairs arriving as the set they already were — reaches no
+/// candidate. Each record's subject is worked out once per record instance, so
+/// this costs a pass over the records and not a derivation.
+final enhancementCandidateSourceProvider = Provider<EnhancementCandidateSource>((ref) {
+  final (:active, :archive) = ref.watch(settledRecordStoresProvider);
+  final dismissed = ref.watch(enhancementDismissedPairsProvider).asData?.value ?? const <RecordIdPair>{};
+  return EnhancementCandidateSource([
+    for (final record in active) enhancementSubjectOf(record),
+    for (final record in archive) enhancementSubjectOf(record),
+  ], dismissed);
+});
+
 /// Every enhancement candidate the app currently has to offer.
 ///
-/// Derived, never persisted: it recomputes whenever either store's list, the
-/// factor table or the dismissal set changes, so adding, deleting or
-/// re-recognising a record moves the list without anything invalidating it by
-/// hand. Exact duplicates are offered whatever state the factor table is in, as
-/// they need no factor colour; every other pair only once the table has loaded,
-/// since the colour of a factor is what decides it.
+/// Derived, never persisted: it recomputes whenever the subjects of the stored
+/// records ([EnhancementSubject]), the factor table or the dismissal set
+/// changes, so adding, deleting or re-recognising a record moves the list
+/// without anything invalidating it by hand. Exact duplicates are offered
+/// whatever state the factor table is in, as they need no factor colour; every
+/// other pair only once the table has loaded, since the colour of a factor is
+/// what decides it.
 final pendingEnhancementCandidatesProvider = Provider<List<EnhancementCandidate>>((ref) {
   final info = ref.watch(factorInfoLoader).asData;
-  final active = ref.watch(charaDetailRecordStorageLoaderProvider).asData?.value ?? const <CharaDetailRecord>[];
-  final archive = ref.watch(charaDetailArchiveStorageLoaderProvider).asData?.value ?? const <CharaDetailRecord>[];
-  final dismissed = ref.watch(enhancementDismissedPairsProvider).asData?.value ?? const <RecordIdPair>{};
+  final source = ref.watch(enhancementCandidateSourceProvider);
   return findEnhancementCandidates(
-    [...active, ...archive],
+    source.subjects,
     info == null ? null : FactorClassifier.fromInfo(info.value),
-    dismissed: dismissed,
+    dismissed: source.dismissed,
   );
 });
 
@@ -633,7 +788,7 @@ final class EnhancementMergeChoices {
   /// Where the merge was started from. See [EnhancementMergeRoute].
   ///
   /// The route the defaults follow is the one of the merge's first run: a re-run
-  /// of an unfinished merge takes it from the merge marker instead.
+  /// of an unfinished merge takes it from the merges in progress instead.
   final EnhancementMergeRoute route;
 
   /// Per memo storage key: the value the survivor keeps, `null` for "no memo".
@@ -699,8 +854,15 @@ final class _MetadataKeyFile {
 
   Map<String, dynamic> get data => (json['data'] as Map).cast<String, dynamic>();
 
-  /// This file's contents with [data] replaced, in its own encoding.
-  String withData(Map<String, dynamic> next) => const JsonEncoder.withIndent('    ').convert({...json, 'data': next});
+  /// Each record entry's time ([RatingData.writtenAt], [MemoData.writtenAt]), the same key in both stores.
+  Map<String, dynamic> get writtenAt => switch (json['writtenAt']) {
+    final Map map => map.cast<String, dynamic>(),
+    _ => const {},
+  };
+
+  /// This file's contents with [data] and [writtenAt] replaced, in its own encoding.
+  String withData(Map<String, dynamic> next, Map<String, dynamic> nextWrittenAt) =>
+      const JsonEncoder.withIndent('    ').convert({...json, 'data': next, 'writtenAt': nextWrittenAt});
 }
 
 /// Every key file under [directory], or `null` when one of them cannot be used.
@@ -742,23 +904,23 @@ Future<List<_MetadataKeyFile>?> _readMetadataKeyFiles(DirectoryPath directory, v
   return files;
 }
 
-/// The record a merge of [older] and [retired] leaves behind.
+/// The `record.json` of the survivor under [older]'s id that keeps [content]'s record — [older]'s own, or the one merged
+/// into it —, showing [body], the merge's decision ([syncMergeBody]), written where [writesBody].
 ///
-/// Pure, and the whole of the survivor's table:
+/// The whole of the survivor's table:
 /// * the **content** — factors, skills, races, everything outside the metadata,
 ///   plus the metadata fields that describe how that content was produced — is
-///   the side the user approved to keep ([contentFromOlder]);
+///   the side the user approved to keep;
 /// * the **identity** — the record id and the captured date — is the older
 ///   record's. The date travels with the id because it is what decides which id
 ///   is older, so a survivor that took the newer date would be re-ordered
 ///   against a third copy at the next merge and the chain would stop converging;
-/// * each **parent slot** is the older record's link if it has one and the
-///   retired record's otherwise, except that a link naming either side of this
-///   merge is dropped. Enhancement never changes a record's parents, so the two
-///   sides' links name the same snapshot; taking the set one first keeps the
-///   resolver's additive contract, which never re-points a link that is set.
+/// * the **parents** and the time of the body are [body]'s: the parents travel with the body, but a link naming either
+///   side of the merge; the time is [older]'s where [body] is not written;
+/// * the **binding**, the **geometry** and the **icon** are [body]'s too: they go with the content side's images, whose
+///   tree the survivor keeps;
 ///
-/// [Metadata.relationBonus] is carried from the content side as it stands. It is
+/// [Metadata.relationBonus] is [relationBonus], the content side's as it stands ([SyncMergePlan.bonusFrom]). It is
 /// derived from the resolved lineage, so the resolution that follows a merge is
 /// what makes it right; copying it keeps the survivor readable until then
 /// instead of blanking a number the merge did not change.
@@ -767,31 +929,28 @@ Future<List<_MetadataKeyFile>?> _readMetadataKeyFiles(DirectoryPath directory, v
 /// [CharaDetailRecord] or [Metadata] stops this function compiling, which is the
 /// review this table needs. A `copyWith` would carry it silently from whichever
 /// side happened to be the receiver.
-CharaDetailRecord synthesizeSurvivor({
+CharaDetailRecord _survivorRecord({
   required CharaDetailRecord older,
-  required CharaDetailRecord retired,
-  required bool contentFromOlder,
+  required CharaDetailRecord content,
+  required SyncBody body,
+  required bool writesBody,
+  required int? relationBonus,
 }) {
-  final content = contentFromOlder ? older : retired;
-  final merging = {older.id, retired.id};
-  String? link(String? fromOlder, String? fromRetired) {
-    final chosen = fromOlder ?? fromRetired;
-    return merging.contains(chosen) ? null : chosen;
-  }
-
-  final olderId = older.metadata.recordId;
-  final retiredId = retired.metadata.recordId;
   final metadata = Metadata(
     content.metadata.formatVersion,
     content.metadata.region,
-    RecordId(older.id, link(olderId.parent1, retiredId.parent1), link(olderId.parent2, retiredId.parent2)),
+    RecordId(older.id, body.parents['parent1'], body.parents['parent2']),
     content.metadata.trainerId,
     older.metadata.capturedDate,
     content.metadata.recognizerVersion,
     content.metadata.stage,
     content.metadata.strategy,
-    content.metadata.relationBonus,
+    relationBonus,
     content.metadata.recordType,
+    body.binding,
+    body.geometry,
+    body.icon,
+    writesBody ? body.time : older.metadata.bodyWrittenAt,
   );
   return CharaDetailRecord(
     metadata,
@@ -853,7 +1012,7 @@ final enhancementMergeSeamsProvider = Provider<EnhancementMergeSeams>(
 /// disk** ([survivorPublishedUnlocked]), and the one fact that could let an
 /// interrupted merge undo itself — that the retired copy is the leftover of a
 /// merge already applied — is published *before* any byte of that copy is
-/// touched, as the survivor's [mergedIdsFileName] overlay.
+/// touched, as the survivor's [mergesInProgressFileName] overlay.
 final class EnhancementMerge {
   const EnhancementMerge(this._ref);
 
@@ -880,7 +1039,14 @@ final class EnhancementMerge {
     EnhancementMergeChoices choices = const EnhancementMergeChoices(),
     required RecordWriteEffects effects,
   }) {
-    return _ref.read(enhancementMergeFrameProvider).run(body: (_) => _run(candidate, keptContentId, choices, effects));
+    final merging = _ref
+        .read(enhancementMergeFrameProvider)
+        .run(body: (_) => _run(candidate, keptContentId, choices, effects));
+    return merging.then((result) {
+      // A merge that wrote anything — every step, or a stop after the survey — is an edit of what sync carries.
+      if (result.needsReload && _ref.mounted) _ref.read(syncLocalEditsProvider.notifier).edited();
+      return result;
+    });
   }
 
   Future<EnhancementMergeResult> _run(
@@ -911,7 +1077,9 @@ final class EnhancementMerge {
     final (:older, newer: retired) = held;
     final mergedByOlder = await readMergedIds(older.directory);
     final mergedByRetired = await readMergedIds(retired.directory);
-    if (mergedByOlder == null || mergedByRetired == null) {
+    final inProgressByOlder = await readMergesInProgress(older.directory);
+    final inProgressByRetired = await readMergesInProgress(retired.directory);
+    if (mergedByOlder == null || mergedByRetired == null || inProgressByOlder == null || inProgressByRetired == null) {
       return const EnhancementMergeResult(
         outcome: EnhancementMergeOutcome.refusedStorageUnreadable,
         needsReload: false,
@@ -920,8 +1088,10 @@ final class EnhancementMerge {
     // Published before any byte of the retired copy could be destroyed, so it is
     // the one fact about an earlier attempt on this pair that outlives it: a
     // survivor is already on disk under the older id, carrying the content that
-    // attempt's user approved.
-    final alreadyApplied = mergedByOlder.ids.contains(retiredId);
+    // attempt's user approved. The absorbed ids are not that fact: a record can
+    // carry the id of a record beside it because another device merged them.
+    final recordedDefaults = inProgressByOlder[retiredId];
+    final alreadyApplied = recordedDefaults != null;
     final contentFromOlder = candidate.identical ? keptContentId != retiredId : candidate.enhancedId == olderId;
     if (!contentFromOlder && alreadyApplied) {
       // The retired copy is what an earlier merge of this very pair could not
@@ -968,16 +1138,14 @@ final class EnhancementMerge {
     // the pair it reads now is the survivor and its leftover, not the two records
     // whose values the key files still hold, and the screen it was opened from
     // is not the one the first run's defaults followed.
-    final recordedDefaults = mergedByOlder.metadataDefaults;
-    final metadataDefaults = alreadyApplied && recordedDefaults != null && recordedDefaults.retiredId == retiredId
-        ? recordedDefaults
-        : (
-            retiredId: retiredId,
-            route: choices.route,
-            identical: candidate.identical,
-            contentFromOlder: contentFromOlder,
-            enhancedIsOlder: candidate.enhancedId == olderId,
-          );
+    final MergeDefaults metadataDefaults =
+        recordedDefaults ??
+        (
+          route: choices.route,
+          identical: candidate.identical,
+          contentFromOlder: contentFromOlder,
+          enhancedIsOlder: candidate.enhancedId == olderId,
+        );
     // A survivor an earlier attempt already published is read back, not built
     // again. Memory is not what decides here: nothing guarantees it was loaded
     // after that publication, and if it was not, synthesising here would put the
@@ -992,9 +1160,74 @@ final class EnhancementMerge {
         needsReload: false,
       );
     }
+    // The archive states the merge decides on. Keeping the older content keeps its tree and its note as they are: the
+    // note is read as the store reads it — none, where it cannot be read — and the decision, an edit of the older
+    // record's state into that same state, writes nothing whatever it reads; the retired record's state is not read.
+    // Keeping the retired content reads both notes, and one that cannot be read refuses the merge.
+    final RecordArchiveNote? olderArchive;
+    final MergedArchiveStates states;
+    if (contentFromOlder) {
+      olderArchive = (await readRecordNotes(older.directory)).archive;
+      final shown = (olderArchive ?? RecordArchiveNote.empty).valueIn(archiveStore: _inArchive(older));
+      states = (shown: shown, kept: shown, keptHasNote: false);
+    } else {
+      olderArchive = null;
+      try {
+        states = await readMergedArchiveStates(
+          olderDir: older.directory,
+          olderInArchive: _inArchive(older),
+          keptDir: retired.directory,
+          keptInArchive: _inArchive(retired),
+        );
+      } catch (error, stackTrace) {
+        logger.w('Refusing a merge of $olderId and $retiredId: an archive note cannot be read.', error, stackTrace);
+        return const EnhancementMergeResult(
+          outcome: EnhancementMergeOutcome.refusedStorageUnreadable,
+          needsReload: false,
+        );
+      }
+    }
+    // The two records the merge decides on ([syncMerge]). A re-run's older record is the survivor it read back, the
+    // content it keeps; the first run's content side carries its binding ([_bound]).
+    final olderRecord = applied?.record ?? (contentFromOlder ? await _bound(older) : older.record);
+    final contentRecord = contentFromOlder ? olderRecord : await _bound(retired);
+    SyncMergeSide sideOf(CharaDetailRecord record, RecordArchiveValue stage, List<String> absorbed) => (
+      id: record.id,
+      body: syncBodyOf(record),
+      bodyTime: record.metadata.bodyWrittenAt,
+      stage: (value: stage.state.option, time: stage.writtenAt),
+      absorbed: absorbed.toSet(),
+    );
+    final plan = syncMerge(
+      older: sideOf(olderRecord, states.shown, mergedByOlder),
+      retired: sideOf(contentFromOlder ? retired.record : contentRecord, states.kept, mergedByRetired),
+      contentFromOlder: contentFromOlder,
+      writeAt: valueWriteTime,
+    );
+    // A survivor a re-run read back is published again as the bytes it read: the decision it holds was made by the run
+    // that published it.
     final survivor =
         applied?.record ??
-        synthesizeSurvivor(older: older.record, retired: retired.record, contentFromOlder: contentFromOlder);
+        _survivorRecord(
+          older: olderRecord,
+          content: contentRecord,
+          body: plan.body,
+          writesBody: plan.writesBody,
+          relationBonus: (plan.bonusFrom == olderId ? olderRecord : contentRecord).metadata.relationBonus,
+        );
+    // The archive state is the kept side's, written with the publication that makes it the survivor's. Keeping the
+    // older content keeps its tree and its note as they are; keeping the retired content would otherwise carry the
+    // retired record's note, and with it a time the survivor never showed.
+    final archiveNote = contentFromOlder
+        ? null
+        : survivorArchiveNote(plan.stage, states: states, keptInArchive: _inArchive(retired));
+    // Both sides' unfinished merges stay protected under the survivor; an entry whose retired record is gone is
+    // dropped here, as it protects nothing.
+    final inProgress = {
+      for (final MapEntry(:key, :value) in {...inProgressByOlder, ...inProgressByRetired}.entries)
+        if (_locate(stores, key) != null) key: value,
+      retiredId: metadataDefaults,
+    };
     final overlays = <WebRecordWriteFile>[
       (
         relativeSegments: const ['record.json'],
@@ -1002,14 +1235,21 @@ final class EnhancementMerge {
             applied?.bytes ??
             Uint8List.fromList(utf8.encode(const JsonEncoder.withIndent('    ').convert(survivor.toMap()))),
       ),
-      (
-        relativeSegments: const [mergedIdsFileName],
-        bytes: mergedIdsBytes((
-          ids: [...mergedByOlder.ids, ...mergedByRetired.ids, retiredId],
-          metadataDefaults: metadataDefaults,
-        )),
-      ),
+      (relativeSegments: const [mergedIdsFileName], bytes: mergedIdsBytes(plan.absorbed.toList())),
+      (relativeSegments: const [mergesInProgressFileName], bytes: mergesInProgressBytes(inProgress)),
+      if (archiveNote != null) (relativeSegments: const [recordArchiveNoteName], bytes: archiveNote),
     ];
+    // What the survivor holds beside its record.json once published, which its store holds with it: the note the
+    // publication writes, else the note of the tree it is made of — the older record's own, or none for the retired
+    // tree, whose note [survivorArchiveNote] found empty.
+    final survivorNotes = RecordNotes(
+      archive: archiveNote != null
+          ? RecordArchiveNote.decode(utf8.decode(archiveNote))
+          : contentFromOlder
+          ? olderArchive
+          : RecordArchiveNote.empty,
+      absorbed: plan.absorbed,
+    );
     final storeName = content.store.rootDirectory.name;
     // The base is the tree the survivor is made of. When the content side is the
     // older record that is the target's own tree, which `publish` takes as the
@@ -1081,6 +1321,9 @@ final class EnhancementMerge {
     }
 
     // ---- Step 4: re-key every metadata file ---------------------------------
+    // Each file is settled from what it holds now ([syncMergeCell]), with the value the screen keeps for it
+    // ([EnhancementMergeChoices.valueFor]) — on a re-run as on the first run: the survivor a re-run reuses decides
+    // nothing of the files, and the ones an earlier run settled hold nothing the decision writes again.
     try {
       for (final target in [
         (files: ratingFiles, overrides: Map<String, Object?>.from(choices.rating)),
@@ -1129,6 +1372,11 @@ final class EnhancementMerge {
       // applied either way, and pressing Merge again finishes it.
       return const EnhancementMergeResult(outcome: EnhancementMergeOutcome.failedDelete, needsReload: true);
     }
+    // Only now that the retired record is gone: until then its copy is the leftover the entry protects the survivor
+    // from, and the entry is what tells a retry that.
+    if (!await _settleInProgress(pathInfo.charaDetailDir / storeName / olderId, inProgress, retiredId, seams)) {
+      return const EnhancementMergeResult(outcome: EnhancementMergeOutcome.failedDelete, needsReload: true);
+    }
 
     // ---- Step 6: republish what memory holds --------------------------------
     // Every byte this describes is already on disk, so a throw here costs this
@@ -1144,7 +1392,7 @@ final class EnhancementMerge {
         // so the older store's row is not replaced but removed.
         older.store.forgetRecordInMemory(olderId);
       }
-      survivorStore.adoptRecordInMemory(survivor);
+      survivorStore.adoptRecordInMemory(survivor, notes: survivorNotes);
       // Step 3 wrote these and deliberately left memory alone, so that no store
       // ever published a half-rewritten set. This is where the set becomes
       // whole. Without it the session goes on serving descendants whose parent
@@ -1157,7 +1405,11 @@ final class EnhancementMerge {
           store.store.adoptRecordInMemory(record);
         }
       }
-      _renameInMemoryReferences(olderId: olderId, retiredId: retiredId);
+      _renameInMemoryReferences(
+        olderId: olderId,
+        retiredId: retiredId,
+        survivorSource: _inArchive(content) ? RecordSource.archive : RecordSource.active,
+      );
       await _fillInheritance(stores, survivor);
     } catch (error, stackTrace) {
       logger.e('A merge of $olderId and $retiredId was applied; republishing it into memory threw.', error, stackTrace);
@@ -1199,8 +1451,11 @@ final class EnhancementMerge {
   /// re-run reads both entries again to settle [chosen]; after the write the file
   /// is finished.
   ///
-  /// A file whose older entry already equals [chosen] and that holds no retired
-  /// entry is not written.
+  /// What the file's two entries become is the merge's decision for the column ([syncMergeCell], by
+  /// [valueWriteTime]), made from what the file holds now — on a re-run as on the first run: the older entry's time
+  /// stays where [chosen] is the value it already shows, none included, and is the time of this write over it where
+  /// [chosen] is another; the retired entry's time goes with its value. A file whose older entry stays and that holds
+  /// nothing under the retired id is not written.
   Future<void> _rekeyKeyFile(
     _MetadataKeyFile file, {
     required EnhancementMergeSeams seams,
@@ -1209,17 +1464,52 @@ final class EnhancementMerge {
     required Object? chosen,
   }) async {
     final data = file.data;
-    final settled = chosen == null ? !data.containsKey(olderId) : data[olderId] == chosen;
-    if (settled && !data.containsKey(retiredId)) {
+    final writtenAt = file.writtenAt;
+    SyncHeldValue<Object> held(String id) => (value: data[id], time: writtenAt[id] as int?);
+    final cell = syncMergeCell<Object>(
+      older: held(olderId),
+      retired: held(retiredId),
+      chosen: chosen,
+      writeAt: valueWriteTime,
+    );
+    final written = cell.older;
+    if (written == null && !cell.dropsRetired) {
       return;
     }
     final next = {...data}..remove(retiredId);
+    final nextWrittenAt = {...writtenAt}..remove(retiredId);
     if (chosen == null) {
       next.remove(olderId);
     } else {
       next[olderId] = chosen;
     }
-    await seams.writeMetadata(file.file, file.withData(next));
+    if (written != null) {
+      nextWrittenAt[olderId] = written.time;
+    }
+    await seams.writeMetadata(file.file, file.withData(next, nextWrittenAt));
+  }
+
+  /// Removes [retiredId]'s entry from the survivor's merges in progress, answering whether it is gone; the file goes
+  /// with its last entry.
+  Future<bool> _settleInProgress(
+    DirectoryPath survivorDir,
+    Map<String, MergeDefaults> inProgress,
+    String retiredId,
+    EnhancementMergeSeams seams,
+  ) async {
+    final rest = {...inProgress}..remove(retiredId);
+    final file = survivorDir.filePath(mergesInProgressFileName);
+    try {
+      if (rest.isEmpty) {
+        await seams.deleteEntry(file);
+      } else {
+        await seams.writeMetadata(file, utf8.decode(mergesInProgressBytes(rest)));
+      }
+      return true;
+    } catch (error, stackTrace) {
+      logger.e('Could not mark the merge of $retiredId into ${survivorDir.name} as finished.', error, stackTrace);
+      return false;
+    }
   }
 
   /// Re-points every dismissed pair that names the retired id at the older one.
@@ -1228,7 +1518,7 @@ final class EnhancementMerge {
   /// `parent1` is: left alone, a pair the user refused would be offered again
   /// the moment the survivor took the retired record's place in it. A pair that
   /// collapses to one id is dropped — a record is never a candidate against
-  /// itself.
+  /// itself. The pairs it leaves are the merge's decision ([syncRekeyPairs]).
   Future<void> _rekeyDismissals(
     FilePath file,
     Set<RecordIdPair> dismissed,
@@ -1236,19 +1526,21 @@ final class EnhancementMerge {
     String olderId,
     String retiredId,
   ) async {
-    if (!dismissed.any((pair) => pair.first == retiredId || pair.second == retiredId)) {
+    final rekeyed = syncRekeyPairs(
+      {for (final pair in dismissed) syncPairOf(pair.first, pair.second)},
+      retired: retiredId,
+      older: olderId,
+    );
+    if (rekeyed == null) {
       return;
     }
-    String rename(String id) => id == retiredId ? olderId : id;
-    final rekeyed = <RecordIdPair>{};
-    for (final pair in dismissed) {
-      final first = rename(pair.first);
-      final second = rename(pair.second);
-      if (first != second) {
-        rekeyed.add(RecordIdPair(first, second));
-      }
-    }
-    await seams.writeMetadata(file, dismissedPairsJson(rekeyed));
+    await seams.writeMetadata(
+      file,
+      dismissedPairsJson([
+        for (final pair in rekeyed)
+          if (pair.split('+') case [final a, final b]) RecordIdPair(a, b),
+      ]),
+    );
   }
 
   /// Every in-memory holder of a record id that can still name the retired one.
@@ -1257,8 +1549,14 @@ final class EnhancementMerge {
   /// delete already dropped the retired row. The capture state is one call for
   /// both of the capture state's rows — the event's `recordId` is derived from the
   /// state's `duplicateRecordId` and link, so re-pointing the state is what
-  /// re-points the event.
-  void _renameInMemoryReferences({required String olderId, required String retiredId}) {
+  /// re-points the event. A pending focus request is the one holder that also
+  /// names a record set, so it is re-pointed when it names either input, and
+  /// the set the table shows stays the user's.
+  void _renameInMemoryReferences({
+    required String olderId,
+    required String retiredId,
+    required RecordSource survivorSource,
+  }) {
     for (final provider in [selectedRecordIdsProvider, pinnedRecordIdsProvider]) {
       final ids = _ref.read(provider);
       if (!ids.contains(retiredId)) {
@@ -1270,9 +1568,10 @@ final class EnhancementMerge {
         olderId,
       });
     }
-    if (_ref.read(charaDetailFocusRecordProvider) == retiredId) {
-      _ref.read(charaDetailFocusRecordProvider.notifier).set(olderId);
-    }
+    // A pending request for either input names the survivor now, in the set the survivor lives in: a cross-store
+    // merge moves the older id itself to the enhanced side's store.
+    final survivor = RecordFocusRequest(olderId, survivorSource);
+    relocateRecordFocus(_ref.base, {retiredId: survivor, olderId: survivor});
     _ref.read(charaDetailCaptureStateProvider.notifier).renameRecord(from: retiredId, to: olderId);
   }
 
@@ -1315,6 +1614,10 @@ final class EnhancementMerge {
       }
     }
   }
+
+  /// Whether [record] is in the archive store.
+  bool _inArchive(_HeldRecord record) =>
+      identical(record.store, _ref.read(charaDetailArchiveStorageLoaderProvider.notifier));
 
   /// Applies [effects] to [changed], trees whose contents this merge replaced or
   /// removed.
@@ -1398,6 +1701,18 @@ final class EnhancementMerge {
     }
   }
 
+  /// The record of the content side, [held], with the binding of its body.
+  ///
+  /// The content side's tree becomes the survivor's, and the merge lets go of the other side's images, so where the
+  /// content side carries no binding yet it is worked out here from that tree, with the geometry and the icon, and
+  /// placed with them ([computeRecordBodyImages]), before the publication that replaces it: the binding is one of the facts that decide whether the kept body is the one the older record shows
+  /// ([syncMergeBody]), and a binding not worked out yet may name another capture. The other side's binding is never
+  /// worked out: when its content is not kept, its body goes with its images and nothing reads either — the older
+  /// record kept for its id alone is read with the binding it carries, and one not worked out disagrees with none.
+  Future<CharaDetailRecord> _bound(_HeldRecord held) async => held.record.metadata.binding != null
+      ? held.record
+      : placeOnRecord(held.record, images: await computeRecordBodyImages(held.directory));
+
   /// Every record of [store] that names [retiredId] as a parent, with that slot
   /// pointing at [olderId] instead.
   ///
@@ -1405,6 +1720,8 @@ final class EnhancementMerge {
   /// as step 2 published it, and the retired one is about to go, so writing
   /// either from the memory this reads would put back the content the merge
   /// replaced.
+  ///
+  /// Which slots change is the merge's decision ([syncReparented]).
   List<CharaDetailRecord> _reparented(CharaDetailRecordMergeSurface store, String olderId, String retiredId) {
     final updated = <CharaDetailRecord>[];
     for (final record in store.recordsInMemory) {
@@ -1412,42 +1729,15 @@ final class EnhancementMerge {
         continue;
       }
       final id = record.metadata.recordId;
-      if (id.parent1 != retiredId && id.parent2 != retiredId) {
+      final parents = syncReparented(
+        {'parent1': ?id.parent1, 'parent2': ?id.parent2},
+        retired: retiredId,
+        older: olderId,
+      );
+      if (parents == null) {
         continue;
       }
-      final metadata = Metadata(
-        record.metadata.formatVersion,
-        record.metadata.region,
-        RecordId(
-          id.self,
-          id.parent1 == retiredId ? olderId : id.parent1,
-          id.parent2 == retiredId ? olderId : id.parent2,
-        ),
-        record.metadata.trainerId,
-        record.metadata.capturedDate,
-        record.metadata.recognizerVersion,
-        record.metadata.stage,
-        record.metadata.strategy,
-        record.metadata.relationBonus,
-        record.metadata.recordType,
-      );
-      updated.add(
-        CharaDetailRecord(
-          metadata,
-          record.trainee,
-          record.evaluationValue,
-          record.status,
-          record.aptitudes,
-          record.skills,
-          record.factors,
-          record.supportCards,
-          record.family,
-          record.fans,
-          record.scenario,
-          record.trainedDate,
-          record.races,
-        ),
-      );
+      updated.add(placeOnRecord(record, parents: (parent1: parents['parent1'], parent2: parents['parent2'])));
     }
     return updated;
   }

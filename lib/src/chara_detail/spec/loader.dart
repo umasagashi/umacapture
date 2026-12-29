@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:collection/collection.dart';
 import 'package:dart_mappable/dart_mappable.dart';
@@ -9,11 +10,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:trina_grid/trina_grid.dart';
 
 import '/src/chara_detail/chara_detail_record.dart';
+import '/src/chara_detail/record_operation.dart';
+import '/src/chara_detail/record_sync_edits.dart';
+import '/src/chara_detail/record_sync_merge.dart';
 import '/src/chara_detail/spec/base.dart';
 import '/src/chara_detail/spec/item_cell.dart';
 import '/src/chara_detail/spec/item_display.dart';
+import '/src/chara_detail/spec/preset.dart';
 import '/src/chara_detail/spec/spec_tree.dart';
 import '/src/chara_detail/storage.dart';
+import '/src/chara_detail/value_write_time.dart';
 import '/src/core/mapper_init.dart';
 import '/src/core/path_entity.dart';
 import '/src/core/providers.dart';
@@ -21,6 +27,7 @@ import '/src/core/sentry_util.dart';
 import '/src/core/utils.dart';
 import '/src/core/version_check.dart';
 import '/src/gui/toast.dart';
+import '/src/preference/storage_box.dart';
 
 part 'loader.mapper.dart';
 
@@ -170,6 +177,12 @@ final _charaCardInfoLoader = FutureProvider<List<CharaCardInfo>>((ref) async {
 
 final charaCardInfoProvider = Provider<List<CharaCardInfo>>((ref) {
   return ref.watch(_charaCardInfoLoader).value!;
+});
+
+/// The name of character card [card], or null while the module files are not loaded or the card is
+/// unknown to them. For a screen that can open before the modules have been read.
+final charaCardNameProvider = Provider.family<String?, int>((ref, card) {
+  return ref.watch(_charaCardInfoLoader).value?.getOrNull(card)?.names.first;
 });
 
 final raceTitleInfoLoader = FutureProvider<List<RaceTitleInfo>>((ref) async {
@@ -339,15 +352,108 @@ T? _dataForMutation<T>(AsyncValue<T> state, {required String storage, required S
   return value;
 }
 
-@MappableClass()
+// A rating or memo storage file holds two kinds of value, each with the time it was written ([valueWriteTime]): one
+// per record (`data`, timed in `writtenAt`) and the column's title (`title`, timed in `titleWrittenAt`). A value is
+// "none" as well as a string or a number: a record field written to none keeps its time in `writtenAt` and has no
+// entry in `data`, and a title written to none is `titleCleared` — `title` keeps its last text, because `title` and
+// `data` keep the shape every earlier version reads and writes. A value with no time is one written before times
+// existed, and reads as older than every timed write. A storage whose title is none is a removed column storage: it is
+// not listed, and its file stays to hold the times of what the removal wrote.
+
+/// The times a column storage holds once it is removed ([syncRemoveColumn]): each record field's — kept for every field
+/// written to none as well — from the fields [current] holds a value in and their [writtenAt], and its title's, from
+/// [title] (null where it is none) written at [titleWrittenAt].
+///
+/// A field a [listed] record holds a value in becomes none, written now; a field already none keeps its time, since
+/// nothing changes there; and nothing at all is kept for a record that is not listed, whose old value goes with the
+/// file's former contents. The title is none from now, unless it already was.
+({Map<String, int> writtenAt, int? titleWrittenAt}) _timesAfterRemoval(
+  Map<String, Object> current,
+  Map<String, int> writtenAt, {
+  required String? title,
+  required int? titleWrittenAt,
+  required Set<String>? listed,
+}) {
+  final removal = syncRemoveColumn<Object>(
+    cells: {
+      for (final MapEntry(:key, :value) in writtenAt.entries)
+        if (!current.containsKey(key)) key: (value: null, time: value),
+      for (final MapEntry(:key, :value) in current.entries) key: (value: value, time: writtenAt[key]),
+    },
+    title: (value: title, time: titleWrittenAt),
+    listed: listed,
+    writeAt: valueWriteTime,
+  );
+  return (
+    writtenAt: {for (final MapEntry(key: id, value: none) in removal.cells.entries) id: ?(none?.time ?? writtenAt[id])},
+    titleWrittenAt: removal.title?.time ?? titleWrittenAt,
+  );
+}
+
+@MappableClass(ignoreNull: true)
 class RatingData with RatingDataMappable {
   final String title;
   final Map<String, double> data;
 
-  RatingData({required this.title, required this.data});
+  /// When each record field was written, in milliseconds since the epoch, for fields with a value and fields
+  /// written to none alike. Mutable, as [data] is, for the in-place edit of a drag.
+  final Map<String, int> writtenAt;
 
-  RatingData copyWith({String? title, Map<String, double>? data}) {
-    return RatingData(title: title ?? this.title, data: data ?? this.data);
+  /// When [title] (or its being none) was written, or null for a title written before times existed.
+  final int? titleWrittenAt;
+
+  /// Whether the title is none: the column storage was removed.
+  final bool titleCleared;
+
+  RatingData({
+    required this.title,
+    required this.data,
+    Map<String, int>? writtenAt,
+    this.titleWrittenAt,
+    this.titleCleared = false,
+  }) : writtenAt = writtenAt ?? {};
+
+  RatingData copyWith({
+    String? title,
+    Map<String, double>? data,
+    Map<String, int>? writtenAt,
+    int? titleWrittenAt,
+    bool? titleCleared,
+  }) {
+    return RatingData(
+      title: title ?? this.title,
+      data: data ?? this.data,
+      writtenAt: writtenAt ?? this.writtenAt,
+      titleWrittenAt: titleWrittenAt ?? this.titleWrittenAt,
+      titleCleared: titleCleared ?? this.titleCleared,
+    );
+  }
+
+  /// This storage with its title set to [next] ([syncEdit]), or null where it already holds it.
+  RatingData? withTitle(String next) {
+    final edit = syncEdit((value: titleCleared ? null : title, time: titleWrittenAt), next, writeAt: valueWriteTime);
+    if (edit == null) {
+      return null;
+    }
+    return copyWith(title: next, titleCleared: false, titleWrittenAt: edit.time);
+  }
+
+  /// This storage removed ([_timesAfterRemoval]).
+  RatingData removed(Set<String>? listed) {
+    final times = _timesAfterRemoval(
+      data,
+      writtenAt,
+      title: titleCleared ? null : title,
+      titleWrittenAt: titleWrittenAt,
+      listed: listed,
+    );
+    return RatingData(
+      title: title,
+      data: {},
+      writtenAt: times.writtenAt,
+      titleWrittenAt: times.titleWrittenAt,
+      titleCleared: true,
+    );
   }
 
   static RatingData get empty {
@@ -373,6 +479,71 @@ Future<void> _writeMetadataFile(FilePath path, String contents) {
 }
 
 final metadataFileWriterProvider = Provider<MetadataFileWriter>((ref) => _writeMetadataFile);
+
+/// The ids of every listed record, active and archived, or null where a set of them cannot be read.
+///
+/// Removing a column storage writes none into the fields of listed records only (see `RatingData.removed`).
+Future<Set<String>?> listedRecordIds(RefBase ref) async {
+  try {
+    final active = await ref.read(charaDetailRecordStorageLoaderProvider.future);
+    final archive = await ref.read(charaDetailArchiveStorageLoaderProvider.future);
+    return {
+      for (final record in [...active, ...archive]) record.id,
+    };
+  } catch (error, stackTrace) {
+    logger.w("Could not list the records a column storage removal writes into.", error, stackTrace);
+    return null;
+  }
+}
+
+/// What [writeColumnStorageRemoval] did to a column storage file.
+enum ColumnStorageRemoval {
+  /// The file could not be read as a storage: what it held cannot be told, so no none was written for it.
+  unreadable,
+
+  /// Its values and title were written to none now; the file stays to hold those times.
+  written,
+
+  /// Its title and every value were already none, so there was nothing to remove and nothing was written.
+  alreadyRemoved,
+}
+
+/// Removes the column storage in [file] the way its controller's `remove` does — the title and every value a [listed]
+/// record holds become none, written now — and answers what that did ([ColumnStorageRemoval]).
+///
+/// A storage whose title and values are all none already is left byte for byte, since nothing in it changes; one whose
+/// title is none but which holds values written since has those values removed. The removal replaces the file whole
+/// ([FilePath.replaceWhole]), so a failed write throws and the file holds what it held before.
+Future<ColumnStorageRemoval> writeColumnStorageRemoval(
+  FilePath file, {
+  required MetadataStorageKind kind,
+  required Set<String>? listed,
+}) async {
+  initializeMappers();
+  final String removed;
+  try {
+    final json = await file.readAsString();
+    switch (kind) {
+      case MetadataStorageKind.rating:
+        final stored = RatingDataMapper.fromJson(json);
+        if (stored.titleCleared && stored.data.isEmpty) return ColumnStorageRemoval.alreadyRemoved;
+        removed = stored.removed(listed).toJson();
+      case MetadataStorageKind.memo:
+        final stored = MemoDataMapper.fromJson(json);
+        if (stored.titleCleared && stored.data.isEmpty) return ColumnStorageRemoval.alreadyRemoved;
+        removed = stored.removed(listed).toJson();
+    }
+  } catch (error, stackTrace) {
+    logger.w(
+      "Column storage could not be read, so its removal cannot be written: path=${file.path}",
+      error,
+      stackTrace,
+    );
+    return ColumnStorageRemoval.unreadable;
+  }
+  await file.replaceWhole(utf8.encode(removed));
+  return ColumnStorageRemoval.written;
+}
 
 /// Which of the two metadata storages a write belongs to.
 enum MetadataStorageKind { rating, memo }
@@ -582,39 +753,91 @@ class CharaDetailRecordRatingController extends AsyncNotifier<RatingData> with M
   // Mutates the live map in place to avoid rebuilding the data grid on every
   // rating change. [save] snapshots the map before handing it to the writer
   // isolate, so this in-place edit cannot race the serialization.
-  void updateWithoutNotify(String recordId, double rating) {
+  //
+  // The mutators answer whether the value changed: a rating set to the one it
+  // already holds is not a write, so it neither advances the time nor needs a save.
+  bool updateWithoutNotify(String recordId, double rating) {
     final data = _dataFor("a rating for $recordId");
     if (data == null) {
-      return;
+      return false;
     }
+    final edit = _ratingEdit(data, recordId, rating);
+    if (edit == null) {
+      return false;
+    }
+    data.writtenAt[recordId] = edit.time;
     data.data[recordId] = rating;
+    return true;
   }
 
   // Named `updateRating` (not `update`) to avoid colliding with the inherited
   // `AsyncNotifier.update` modifier, which has an incompatible signature.
-  void updateRating(String recordId, double rating) {
+  bool updateRating(String recordId, double rating) {
     final data = _dataFor("a rating for $recordId");
     if (data == null) {
-      return;
+      return false;
     }
-    state = AsyncData(data.copyWith(data: {...data.data, recordId: rating}));
+    final edit = _ratingEdit(data, recordId, rating);
+    if (edit == null) {
+      return false;
+    }
+    state = AsyncData(
+      data.copyWith(data: {...data.data, recordId: rating}, writtenAt: {...data.writtenAt, recordId: edit.time}),
+    );
+    return true;
   }
 
-  void updateTitle(String title) {
+  /// The write of [rating] into [recordId]'s field of [data] ([syncEdit]), or null where it holds it already.
+  static SyncValue<double?>? _ratingEdit(RatingData data, String recordId, double rating) =>
+      syncEdit((value: data.data[recordId], time: data.writtenAt[recordId]), rating, writeAt: valueWriteTime);
+
+  bool updateTitle(String title) {
     final data = _dataFor("a title change");
+    final next = data?.withTitle(title);
+    if (next == null) {
+      return false;
+    }
+    state = AsyncData(next);
+    return true;
+  }
+
+  /// Removes this column storage: its title and every value a [listed] record holds become none, written now.
+  void remove(Set<String>? listed) {
+    final data = _dataFor("removing the storage");
     if (data == null) {
       return;
     }
-    state = AsyncData(data.copyWith(title: title));
+    state = AsyncData(data.removed(listed));
+    save();
   }
 
+  /// Writes what the user made of this storage: an edit of what sync carries ([SyncLocalEdits.edited]).
   void save() {
+    if (_write()) ref.read(syncLocalEditsProvider.notifier).edited();
+  }
+
+  /// Writes what this controller holds, behind every write already issued; false, writing nothing, while it loads.
+  bool _write() {
     final data = _dataFor("a save");
     if (data == null) {
-      return;
+      return false;
     }
-    final contents = data.copyWith(data: {...data.data}).toJson();
+    final contents = data.copyWith(data: {...data.data}, writtenAt: {...data.writtenAt}).toJson();
     enqueueWrite(() => _writeFile(path, contents));
+    return true;
+  }
+
+  /// Puts in place what a sync round took in for this storage: [apply] over what this controller holds now, written
+  /// behind every write already issued, through the chain an edit writes through — so neither can land over the other —
+  /// but no edit of the user's. Answers false, changing nothing, while the storage is still loading.
+  bool takeSynced(RatingData Function(RatingData held) apply) {
+    final data = _dataFor("values a sync round took in");
+    if (data == null) {
+      return false;
+    }
+    state = AsyncData(apply(data));
+    _write();
+    return true;
   }
 }
 
@@ -637,8 +860,11 @@ Future<List<RatingStorageData>> _loadRatings(DirectoryPath directoryPath) async 
   final result = <RatingStorageData>[];
   await for (final e in directoryPath.list()) {
     try {
-      final title = RatingDataMapper.fromJson(await e.asFilePath.readAsString()).title;
-      result.add(RatingStorageData(key: e.stem, title: title));
+      final stored = RatingDataMapper.fromJson(await e.asFilePath.readAsString());
+      // A removed storage keeps its file for the times its removal wrote, and is not listed.
+      if (!stored.titleCleared) {
+        result.add(RatingStorageData(key: e.stem, title: stored.title));
+      }
     } catch (error, stackTrace) {
       logger.w("Skipping unreadable rating file: path=${e.asFilePath.path}", error, stackTrace);
     }
@@ -673,21 +899,80 @@ final charaDetailRecordRatingProvider =
       CharaDetailRecordRatingController.new,
     );
 
-@MappableClass()
+@MappableClass(ignoreNull: true)
 class MemoData with MemoDataMappable {
   final String title;
   final Map<String, String> data;
 
-  MemoData({required this.title, required this.data});
+  /// As [RatingData.writtenAt]; a memo emptied by the user is a field written to none.
+  final Map<String, int> writtenAt;
 
-  MemoData copyWith({String? title, Map<String, String>? data}) {
-    return MemoData(title: title ?? this.title, data: data ?? this.data);
+  /// As [RatingData.titleWrittenAt].
+  final int? titleWrittenAt;
+
+  /// As [RatingData.titleCleared].
+  final bool titleCleared;
+
+  MemoData({
+    required this.title,
+    required this.data,
+    Map<String, int>? writtenAt,
+    this.titleWrittenAt,
+    this.titleCleared = false,
+  }) : writtenAt = writtenAt ?? {};
+
+  MemoData copyWith({
+    String? title,
+    Map<String, String>? data,
+    Map<String, int>? writtenAt,
+    int? titleWrittenAt,
+    bool? titleCleared,
+  }) {
+    return MemoData(
+      title: title ?? this.title,
+      data: data ?? this.data,
+      writtenAt: writtenAt ?? this.writtenAt,
+      titleWrittenAt: titleWrittenAt ?? this.titleWrittenAt,
+      titleCleared: titleCleared ?? this.titleCleared,
+    );
+  }
+
+  /// As [RatingData.withTitle].
+  MemoData? withTitle(String next) {
+    final edit = syncEdit((value: titleCleared ? null : title, time: titleWrittenAt), next, writeAt: valueWriteTime);
+    if (edit == null) {
+      return null;
+    }
+    return copyWith(title: next, titleCleared: false, titleWrittenAt: edit.time);
+  }
+
+  /// As [RatingData.removed].
+  MemoData removed(Set<String>? listed) {
+    final times = _timesAfterRemoval(
+      data,
+      writtenAt,
+      title: titleCleared ? null : title,
+      titleWrittenAt: titleWrittenAt,
+      listed: listed,
+    );
+    return MemoData(
+      title: title,
+      data: {},
+      writtenAt: times.writtenAt,
+      titleWrittenAt: times.titleWrittenAt,
+      titleCleared: true,
+    );
   }
 
   static MemoData get empty {
     return MemoData(title: "pages.chara_detail.columns.memo.title".tr(), data: {});
   }
 }
+
+/// The most characters a memo holds, counted in code points (`String.runes`), on every device whether it syncs or
+/// not (S-03). The memo dialog takes no more than this; a memo already longer is kept as it is, and holds back the
+/// rounds of a syncing device until it is shortened (S-10).
+const memoLengthLimit = 200;
 
 class CharaDetailRecordMemoController extends AsyncNotifier<MemoData> with MetadataWriteChain {
   CharaDetailRecordMemoController(this.key);
@@ -736,44 +1021,73 @@ class CharaDetailRecordMemoController extends AsyncNotifier<MemoData> with Metad
     return state.value?.title ?? MemoData.empty.title;
   }
 
-  void _update({required String recordId, required String memo, required MemoData data}) {
-    state = AsyncData(data.copyWith(data: {...data.data, recordId: memo}));
-  }
-
-  void _remove({required String recordId, required MemoData data}) {
-    state = AsyncData(data.copyWith(data: {...data.data}..remove(recordId)));
-  }
-
   void updateTitle({required String title}) {
     final data = _dataFor("a title change");
-    if (data == null) {
+    final next = data?.withTitle(title);
+    if (next == null) {
       return;
     }
-    state = AsyncData(data.copyWith(title: title));
+    state = AsyncData(next);
     _save();
   }
 
-  void _save() {
-    final data = _dataFor("a save");
+  /// As [CharaDetailRecordRatingController.remove].
+  void remove(Set<String>? listed) {
+    final data = _dataFor("removing the storage");
     if (data == null) {
       return;
     }
-    final contents = data.copyWith(data: {...data.data}).toJson();
+    state = AsyncData(data.removed(listed));
+    _save();
+  }
+
+  /// As [CharaDetailRecordRatingController.save].
+  void _save() {
+    if (_write()) ref.read(syncLocalEditsProvider.notifier).edited();
+  }
+
+  bool _write() {
+    final data = _dataFor("a save");
+    if (data == null) {
+      return false;
+    }
+    final contents = data.copyWith(data: {...data.data}, writtenAt: {...data.writtenAt}).toJson();
     enqueueWrite(() => _writeFile(path, contents));
+    return true;
+  }
+
+  /// As [CharaDetailRecordRatingController.takeSynced].
+  bool takeSynced(MemoData Function(MemoData held) apply) {
+    final data = _dataFor("values a sync round took in");
+    if (data == null) {
+      return false;
+    }
+    state = AsyncData(apply(data));
+    _write();
+    return true;
   }
 
   // Named `updateMemo` (not `update`) to avoid colliding with the inherited
   // `AsyncNotifier.update` modifier, which has an incompatible signature.
+  //
+  // An empty memo is none. A memo the field already holds — none included — is
+  // not a write: nothing is saved and its time does not advance.
   void updateMemo({required String recordId, required String? memo}) {
     final data = _dataFor("a memo for $recordId");
+    final next = memo == null || memo.isEmpty ? null : memo;
     if (data == null) {
       return;
     }
-    if (memo == null || memo.isEmpty) {
-      _remove(recordId: recordId, data: data);
-    } else {
-      _update(recordId: recordId, memo: memo, data: data);
+    final edit = syncEdit((value: data.data[recordId], time: data.writtenAt[recordId]), next, writeAt: valueWriteTime);
+    if (edit == null) {
+      return;
     }
+    state = AsyncData(
+      data.copyWith(
+        data: next == null ? ({...data.data}..remove(recordId)) : {...data.data, recordId: next},
+        writtenAt: {...data.writtenAt, recordId: edit.time},
+      ),
+    );
     _save();
   }
 }
@@ -797,8 +1111,11 @@ Future<List<MemoStorageData>> _loadMemos(DirectoryPath directoryPath) async {
   final result = <MemoStorageData>[];
   await for (final e in directoryPath.list()) {
     try {
-      final title = MemoDataMapper.fromJson(await e.asFilePath.readAsString()).title;
-      result.add(MemoStorageData(key: e.stem, title: title));
+      final stored = MemoDataMapper.fromJson(await e.asFilePath.readAsString());
+      // A removed storage keeps its file for the times its removal wrote, and is not listed.
+      if (!stored.titleCleared) {
+        result.add(MemoStorageData(key: e.stem, title: stored.title));
+      }
     } catch (error, stackTrace) {
       logger.w("Skipping unreadable memo file: path=${e.asFilePath.path}", error, stackTrace);
     }
@@ -829,6 +1146,40 @@ final currentColumnSpecsLoaderProvider = AsyncNotifierProvider<ColumnSpecSelecti
   ColumnSpecSelection.new,
 );
 
+/// Gives the title [title] to every column of every preset whose stored map [heads] picks: the copies of a column
+/// storage's title that the table heads its columns with and that a column's settings start from ([N15-23]). Without
+/// it, a title a sync round gave the storage would be written back over by the next confirm of a column's settings
+/// that still held the old one. The selected preset goes through its [ColumnSpecSelection] where one is alive, which
+/// shows and keeps it; every other preset is rewritten in its stored entry.
+void retitleColumnsInPresets(RefBase ref, bool Function(Map<String, dynamic> stored) heads, String title) {
+  final selected = ref.read(selectedColumnSpecEntryKeyProvider);
+  final box = StorageBox(StorageBoxKey.columnSpec);
+  for (final preset in ref.read(columnPresetIndexProvider).presets) {
+    final entryKey = ColumnPresetIndex.specEntryKey(preset.key);
+    if (entryKey == selected && ref.exists(currentColumnSpecsLoaderProvider)) {
+      ref.read(currentColumnSpecsLoaderProvider.notifier).retitleColumns(heads, title);
+      continue;
+    }
+    final entry = box.entry<String>(entryKey);
+    final raw = entry.pull();
+    if (raw == null) continue;
+    final stored = jsonDecode(raw) as List<dynamic>;
+    if (_retitleStored(stored, heads, title)) entry.push(jsonEncode(stored));
+  }
+}
+
+bool _retitleStored(List<dynamic> stored, bool Function(Map<String, dynamic> stored) heads, String title) {
+  var changed = false;
+  for (final map in stored.whereType<Map<String, dynamic>>()) {
+    if (heads(map) && map['title'] != title) {
+      map['title'] = title;
+      changed = true;
+    }
+    if (map['children'] case final List<dynamic> children) changed = _retitleStored(children, heads, title) || changed;
+  }
+  return changed;
+}
+
 // Thin synchronous view over the loaded column specs. Mutating callers use
 // currentColumnSpecsLoaderProvider.notifier instead.
 final currentColumnSpecsProvider = Provider<List<ColumnSpec>>((ref) {
@@ -851,9 +1202,13 @@ class Grid {
   /// Includes nested (injected) columns, not just top-level ones.
   final Map<String, int> filteredCounts;
 
-  Grid(this.columns, this.rows, this.filteredCounts);
+  /// The record set whose rows these are, or null when the rows are of no settled set: the set is still loading,
+  /// or the grid is a placeholder. A focus request for a record waits for a grid of its own set.
+  final RecordSource? source;
 
-  static Grid get empty => Grid([], [], {});
+  Grid(this.columns, this.rows, this.filteredCounts, {required this.source});
+
+  static Grid get empty => Grid([], [], {}, source: null);
 }
 
 /// Field id of the synthetic checkbox column injected in selection mode.
@@ -952,6 +1307,7 @@ Grid _buildGrid(
   RefBase ref,
   List<CharaDetailRecord> recordList,
   List<ColumnSpec> specList, {
+  required RecordSource? source,
   bool selectionMode = false,
   Set<String> pinnedIds = const {},
 }) {
@@ -1062,7 +1418,7 @@ Grid _buildGrid(
       .sortedBy<num>((e) => e.sortIdx)
       .toList();
 
-  return Grid(columns, rows, filteredCounts);
+  return Grid(columns, rows, filteredCounts, source: source);
 }
 
 final currentGridProvider = Provider<Grid>((ref) {
@@ -1076,6 +1432,11 @@ final currentGridProvider = Provider<Grid>((ref) {
   // rebuilt solely when selection mode itself toggles (enter/exit).
   final gridRef = selectionMode ? ref.base.readOnly : ref.base;
   final recordList = gridRef.watch(displayedRecordsProvider);
+  // The archive lists nothing until it has loaded, which is not the same as holding no record.
+  final source = switch (gridRef.watch(recordSourceProvider)) {
+    RecordSource.archive when !gridRef.watch(charaDetailArchiveStorageLoaderProvider).hasValue => null,
+    final source => source,
+  };
   final specList = gridRef.watch(currentColumnSpecsProvider);
   // Pinned rows render frozen at the top. In selection mode this resolves through
   // the readOnly ref so toggling pins (disabled there anyway) won't rebuild and
@@ -1084,7 +1445,14 @@ final currentGridProvider = Provider<Grid>((ref) {
   final pinnedIds = gridRef.watch(pinnedRecordIdsProvider);
 
   try {
-    return _buildGrid(gridRef, recordList, specList, selectionMode: selectionMode, pinnedIds: pinnedIds);
+    return _buildGrid(
+      gridRef,
+      recordList,
+      specList,
+      source: source,
+      selectionMode: selectionMode,
+      pinnedIds: pinnedIds,
+    );
   } catch (exception, stackTrace) {
     logger.e("Failed to build grid.", exception, stackTrace);
     captureException(exception, stackTrace);

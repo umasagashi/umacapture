@@ -4,8 +4,12 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:umacapture/src/chara_detail/chara_detail_record.dart';
+import 'package:umacapture/src/chara_detail/record_body.dart';
 import 'package:umacapture/src/chara_detail/record_zip.dart';
+import 'package:umacapture/src/chara_detail/value_write_time.dart';
 import 'package:umacapture/src/core/fs/fs_backend.dart';
 import 'package:umacapture/src/core/fs/record_mutation_lock.dart';
 import 'package:umacapture/src/core/fs/record_mutation_lock_shared.dart';
@@ -13,6 +17,7 @@ import 'package:umacapture/src/core/fs/record_recovery_gate.dart';
 import 'package:umacapture/src/core/fs/web_record_persistence.dart';
 import 'package:umacapture/src/core/fs/web_record_write_transaction.dart';
 import 'package:umacapture/src/core/path_entity.dart';
+import 'package:umacapture/src/core/wasm_worker_ops.dart';
 
 import 'support/web_like_fs_backend.dart';
 
@@ -188,7 +193,7 @@ void main() {
     final bothEntered = Completer<void>();
     var entered = 0;
     final releaseDifferent = Completer<void>();
-    Future<bool> different(String id) => persistPlatformRecordUpdateToOpfs(id, storageDir, () async {
+    Future<RecordUpdateOutcome> different(String id) => persistPlatformRecordUpdateToOpfs(id, storageDir, () async {
       entered++;
       if (entered == 2) bothEntered.complete();
       await releaseDifferent.future;
@@ -213,10 +218,10 @@ void main() {
         }
         return action();
       }),
-      writeFile: (target, bytes) async {
+      writeFile: (within, target, bytes) async {
         writes.add(target.path);
-        await target.parent.create(recursive: true);
-        await target.writeAsBytes(bytes);
+        await within.create(target.parent, recursive: true);
+        await within.writeAsBytes(target, bytes);
       },
     );
     final persist = persistPlatformHarvestToOpfs(
@@ -234,7 +239,7 @@ void main() {
     final unavailableWrites = <String>[];
     final unavailable = WebRecordPersistence(
       mutationLock: const RecordMutationLock(null),
-      writeFile: (target, _) async => unavailableWrites.add(target.path),
+      writeFile: (_, target, _) async => unavailableWrites.add(target.path),
     );
     expect(
       () => persistPlatformHarvestToOpfs(
@@ -250,10 +255,10 @@ void main() {
   test('empty and unsafe harvested payloads fail closed before writes', () async {
     final writes = <String>[];
     final persistence = WebRecordPersistence(
-      writeFile: (target, bytes) async {
+      writeFile: (within, target, bytes) async {
         writes.add(target.path);
-        await target.parent.create(recursive: true);
-        await target.writeAsBytes(bytes);
+        await within.create(target.parent, recursive: true);
+        await within.writeAsBytes(target, bytes);
       },
     );
     expect(await persistence.persistFiles(storageDir, const []), isEmpty);
@@ -299,11 +304,11 @@ void main() {
     final persistence = WebRecordPersistence();
     expect(
       await persistPlatformRecordUpdateToOpfs('update', storageDir, () async => null, persistence: persistence),
-      isFalse,
+      RecordUpdateOutcome.failed,
     );
     expect(
       await persistPlatformRecordUpdateToOpfs('update', storageDir, () async => const [], persistence: persistence),
-      isFalse,
+      RecordUpdateOutcome.failed,
     );
     await expectLater(
       persistPlatformRecordUpdateToOpfs(
@@ -316,12 +321,200 @@ void main() {
     );
   });
 
+  group('the recognizer result', () {
+    // The worker hands over the recognizer's own output, `recognized.json`, read from the real fixture; the store
+    // keeps only the `record.json` composed from it ([composeRecordFiles]).
+    final recognizedBytes = File('test/fixtures/recognized.json').readAsBytesSync();
+    final recognized = CharaDetailRecord.fromRecordJson(utf8.decode(recognizedBytes));
+    final id = recognized.metadata.recordId.self;
+    final dir = 'chara_detail/active/$id';
+
+    late List<String> recordJsonWrites;
+    late WebRecordPersistence persistence;
+    setUp(() {
+      recordJsonWrites = [];
+      persistence = WebRecordPersistence(
+        writeFile: (within, target, bytes) async {
+          if (target.name == 'record.json') recordJsonWrites.add(target.path);
+          await within.writeAsBytes(target, bytes);
+        },
+      );
+    });
+
+    Future<List<String>> storedNames() async => [
+      for (final entity in Directory((storageDir / 'chara_detail' / 'active' / id).path).listSync())
+        entity.uri.pathSegments.lastWhere((segment) => segment.isNotEmpty),
+    ]..sort();
+
+    Future<Uint8List> storedRecordJson() =>
+        (storageDir / 'chara_detail' / 'active' / id).filePath('record.json').readAsBytes();
+
+    test('a harvested record is published once, as the record.json composed from its result', () async {
+      // The composed record carries the time it was composed at; one clock reading for both sides.
+      final clock = valueWriteClock;
+      addTearDown(() => valueWriteClock = clock);
+      valueWriteClock = () => 1767225600000;
+      final selection = selectPublishableRecordFiles([
+        (path: '$dir/skill.png', bytes: Uint8List.fromList([1, 2, 3])),
+        (path: '$dir/recognized.json', bytes: recognizedBytes),
+      ]);
+      final result = await persistPlatformHarvestToOpfs(selection.publishable, storageDir, persistence: persistence);
+
+      expect(result.committedIds, {id});
+      expect(recordJsonWrites, hasLength(1));
+      expect(await storedNames(), ['record.json', 'skill.png']);
+      expect(await storedRecordJson(), composeBodyWrite(null, recognized, icon: null)!.toRecordJsonBytes());
+    });
+
+    test('the publication still refuses a result that was not composed', () async {
+      // The store accepts a record by its record.json and nothing else; the result alone is not one.
+      await expectLater(
+        persistPlatformHarvestToOpfs([(path: '$dir/recognized.json', bytes: recognizedBytes)], storageDir),
+        throwsFormatException,
+      );
+      expect(Directory((storageDir / 'chara_detail' / 'active' / id).path).existsSync(), isFalse);
+    });
+
+    // A re-recognition: the worker hands back the stored record.json it was given, with its result beside it, and
+    // the files the recognizer wrote with it ([beside], by name).
+    Future<RecordUpdateOutcome> regenerate(
+      Uint8List stored,
+      Uint8List result, {
+      Map<String, Uint8List> beside = const {},
+    }) => persistPlatformRecordUpdateToOpfs(id, storageDir, () async {
+      return [
+        (path: '$dir/record.json', bytes: stored),
+        (path: '$dir/record_20261021120000.json', bytes: result),
+        (path: '$dir/recognized.json', bytes: result),
+        for (final MapEntry(key: name, value: bytes) in beside.entries) (path: '$dir/$name', bytes: bytes),
+      ];
+    }, persistence: persistence);
+
+    Future<Uint8List> storeWithPlacements() async {
+      final placed = placeOnRecord(
+        composeBodyWrite(null, recognized, icon: null)!,
+        parents: (parent1: 'parent-one', parent2: 'parent-two'),
+        relationBonus: (value: 151),
+      );
+      final bytes = placed.toRecordJsonBytes();
+      await (storageDir / 'chara_detail' / 'active' / id).create(recursive: true);
+      await (storageDir / 'chara_detail' / 'active' / id).filePath('record.json').writeAsBytes(bytes);
+      return bytes;
+    }
+
+    test('a re-recognition that read the same body publishes nothing and succeeds', () async {
+      final stored = await storeWithPlacements();
+
+      expect(await regenerate(stored, recognizedBytes), RecordUpdateOutcome.unchanged);
+      expect(recordJsonWrites, isEmpty);
+      expect(await storedRecordJson(), stored);
+      expect(await storedNames(), ['record.json']);
+    });
+
+    test('T-R5b: a re-recognition that read the same body but cut the icon into other bytes stores the new icon and '
+        'names it', () async {
+      final map = jsonDecode(utf8.decode(recognizedBytes)) as Map<String, dynamic>;
+      final oldIcon = Uint8List.fromList([5, 5, 5]);
+      final newIcon = Uint8List.fromList([7, 7, 7]);
+      (map['metadata'] as Map<String, dynamic>)
+        ..['binding'] = {'factor_png': '1' * 64}
+        ..['icon'] = sha256.convert(oldIcon).toString();
+      final stored = Uint8List.fromList(utf8.encode(jsonEncode(map)));
+      final directory = storageDir / 'chara_detail' / 'active' / id;
+      await directory.create(recursive: true);
+      await directory.filePath('record.json').writeAsBytes(stored);
+      await directory.filePath('trainee.jpg').writeAsBytes(oldIcon);
+
+      expect(await regenerate(stored, stored, beside: {'trainee.jpg': newIcon}), RecordUpdateOutcome.published);
+      expect(await directory.filePath('trainee.jpg').readAsBytes(), newIcon);
+      final metadata = (jsonDecode(utf8.decode(await storedRecordJson())) as Map)['metadata'] as Map;
+      expect(metadata['icon'], sha256.convert(newIcon).toString());
+    });
+
+    test('D-ICON (ii): a re-recognition over a record whose binding is worked out names the icon the recognizer left '
+        'beside its result, and keeps the geometry', () async {
+      final map = jsonDecode(utf8.decode(recognizedBytes)) as Map<String, dynamic>;
+      final binding = {'factor_png': '1' * 64};
+      final geometry = {
+        'factor_png': {
+          'top_left': {
+            'x': 3,
+            'y': 5,
+            'anchor': {'h': 'ScreenStart', 'v': 'ScreenStart'},
+          },
+          'bottom_right': {
+            'x': 11,
+            'y': 17,
+            'anchor': {'h': 'ScreenStart', 'v': 'ScreenEnd'},
+          },
+        },
+      };
+      (map['metadata'] as Map<String, dynamic>)
+        ..['binding'] = binding
+        ..['geometry'] = geometry
+        ..['icon'] = 'a' * 64;
+      final stored = Uint8List.fromList(utf8.encode(jsonEncode(map)));
+      await (storageDir / 'chara_detail' / 'active' / id).create(recursive: true);
+      await (storageDir / 'chara_detail' / 'active' / id).filePath('record.json').writeAsBytes(stored);
+      map['evaluation_value'] = recognized.evaluationValue + 1;
+      final icon = Uint8List.fromList([7, 7, 7]);
+
+      final outcome = await regenerate(
+        stored,
+        Uint8List.fromList(utf8.encode(jsonEncode(map))),
+        beside: {'trainee.jpg': icon},
+      );
+
+      expect(outcome, RecordUpdateOutcome.published);
+      final metadata = (jsonDecode(utf8.decode(await storedRecordJson())) as Map)['metadata'] as Map;
+      expect(
+        [metadata['geometry'], metadata['icon'], metadata['binding']],
+        [geometry, sha256.convert(icon).toString(), binding],
+      );
+    });
+
+    test('D-ICON-3b: a re-recognition whose recognizer cut no icon names the one the store holds, which stays beside '
+        'the result, as a desktop directory keeps its own', () async {
+      final map = jsonDecode(utf8.decode(recognizedBytes)) as Map<String, dynamic>;
+      (map['metadata'] as Map<String, dynamic>)
+        ..['binding'] = {'factor_png': '1' * 64}
+        ..['icon'] = 'a' * 64;
+      final stored = Uint8List.fromList(utf8.encode(jsonEncode(map)));
+      final held = Uint8List.fromList([5, 5, 5]);
+      await (storageDir / 'chara_detail' / 'active' / id).create(recursive: true);
+      await (storageDir / 'chara_detail' / 'active' / id).filePath('record.json').writeAsBytes(stored);
+      await (storageDir / 'chara_detail' / 'active' / id).filePath('trainee.jpg').writeAsBytes(held);
+      map['evaluation_value'] = recognized.evaluationValue + 1;
+
+      expect(await regenerate(stored, Uint8List.fromList(utf8.encode(jsonEncode(map)))), RecordUpdateOutcome.published);
+      final metadata = (jsonDecode(utf8.decode(await storedRecordJson())) as Map)['metadata'] as Map;
+      expect(metadata['icon'], sha256.convert(held).toString());
+      expect(await storedNames(), contains('trainee.jpg'));
+    });
+
+    test('a re-recognition that read another body publishes once and keeps what was placed', () async {
+      final stored = await storeWithPlacements();
+      final map = jsonDecode(utf8.decode(recognizedBytes)) as Map<String, dynamic>;
+      map['evaluation_value'] = recognized.evaluationValue + 1;
+      final changed = Uint8List.fromList(utf8.encode(jsonEncode(map)));
+
+      expect(await regenerate(stored, changed), RecordUpdateOutcome.published);
+      expect(recordJsonWrites, hasLength(1));
+      final written = CharaDetailRecord.fromRecordJson(utf8.decode(await storedRecordJson()));
+      expect(written.evaluationValue, recognized.evaluationValue + 1);
+      expect(written.metadata.recordId.parent1, 'parent-one');
+      expect(written.metadata.recordId.parent2, 'parent-two');
+      expect(written.metadata.relationBonus, 151);
+      expect(await storedNames(), ['record.json', 'record_20261021120000.json']);
+    });
+  });
+
   test('multi-record persistence reports committed IDs when a later record fails', () async {
     final persistence = WebRecordPersistence(
-      writeFile: (target, bytes) async {
+      writeFile: (within, target, bytes) async {
         if (utf8.decode(bytes).contains('second')) throw StateError('synthetic second failure');
-        await target.parent.create(recursive: true);
-        await target.writeAsBytes(bytes);
+        await within.create(target.parent, recursive: true);
+        await within.writeAsBytes(target, bytes);
       },
     );
     final result = await persistence.persistFiles(storageDir, [
@@ -389,7 +582,9 @@ void main() {
     final recordDir = storageDir / 'chara_detail' / 'active' / 'refused';
     await recordDir.create(recursive: true);
     await recordDir.filePath('record.json').writeAsBytes(_recordJson('refused'));
-    final persistence = WebRecordPersistence(transaction: WebRecordWriteTransaction(copyTree: (_, _) async => false));
+    final persistence = WebRecordPersistence(
+      transaction: WebRecordWriteTransaction(copyTree: (_, _, _) async => false),
+    );
 
     final result = await persistence.persistFiles(storageDir, [
       (recordId: 'refused', relativeSegments: ['record.json'], bytes: _recordJson('refused')),
@@ -478,12 +673,12 @@ void main() {
     });
     final persistence = WebRecordPersistence(
       mutationLock: lock,
-      writeFile: (target, bytes) async {
+      writeFile: (within, target, bytes) async {
         if (failSecond && target.name == 'second.bin') {
           throw StateError('synthetic write failure');
         }
-        await target.parent.create(recursive: true);
-        await target.writeAsBytes(bytes);
+        await within.create(target.parent, recursive: true);
+        await within.writeAsBytes(target, bytes);
       },
     );
     final recordDir = storageDir / 'chara_detail' / 'active' / 'failure-id';
@@ -568,15 +763,15 @@ final class _IngestionConcurrencyProbe {
   final release = Completer<void>();
   int entered = 0;
 
-  Future<void> write(FilePath target, Uint8List bytes) async {
+  Future<void> write(OpenedDirectory within, FilePath target, Uint8List bytes) async {
     entered++;
     if (!firstEntered.isCompleted) firstEntered.complete();
     if (entered == expectedBeforeRelease && !allExpectedEntered.isCompleted) {
       allExpectedEntered.complete();
     }
     await release.future;
-    await target.parent.create(recursive: true);
-    await target.writeAsBytes(bytes);
+    await within.create(target.parent, recursive: true);
+    await within.writeAsBytes(target, bytes);
   }
 }
 

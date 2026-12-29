@@ -20,7 +20,7 @@
 // WHAT THIS SUITE DOES NOT REACH, and why:
 //
 //  * `platformStorageZipPreflight` / `platformStorageZipRunner`, and with them
-//    `WebVfs`'s own walk and `aggregateDirectoryTotals` -- not a preference:
+//    `aggregateDirectoryTotals` -- not a preference:
 //    `dart test` cannot compile them (`package:flutter` needs `dart:ui`). The
 //    walk here is written against the same OPFS API `web_vfs.dart` uses, so what
 //    is verified is the browser behaviour that code is written against.
@@ -45,6 +45,8 @@ import 'package:archive/archive.dart';
 // silence the same lint the same way.
 // ignore: depend_on_referenced_packages
 import 'package:test/test.dart';
+import 'package:umacapture/src/core/fs/opfs_directory.dart';
+import 'package:umacapture/src/core/fs/web_vfs.dart';
 import 'package:umacapture/src/core/storage/zip_bundle.dart';
 import 'package:umacapture/src/core/storage/zip_export_limit.dart';
 import 'package:web/web.dart' as web;
@@ -215,5 +217,123 @@ void main() {
       StorageZipLimitVerdict.withinLimit,
       reason: 'the largest single training record measured on a real machine',
     );
+  });
+
+  // The directory a record scan resolves once and then reads a record's files, and looks for its journal slots,
+  // from. It is in this suite because this is the browser suite that writes OPFS trees; `OpfsDirectory` is kept
+  // Flutter-free so that `dart test` can compile it, and `WebVfs` builds its own walk on the same `descendOpfs`.
+  group('a directory opened once', () {
+    const name = 'storage_zip_export_web_test_opened';
+    late web.FileSystemDirectoryHandle root;
+    late web.FileSystemDirectoryHandle dir;
+
+    setUp(() async {
+      root = await web.window.navigator.storage.getDirectory().toDart;
+      dir = await _freshDir(name);
+      await _write(await _child(dir, 'record'), 'record.json', '{"id":1}'.codeUnits);
+      await _child(await _child(await _child(dir, 'journal'), 'v1'), 'slot');
+    });
+
+    tearDown(() async {
+      await root.removeEntry(name, web.FileSystemRemoveOptions(recursive: true)).toDart;
+    });
+
+    test('reads a file that is there, and finds one that is not absent', () async {
+      final record = await OpfsDirectory.open(root, '$name/record');
+      expect(await record.readBytesIfPresent('$name/record/record.json'), '{"id":1}'.codeUnits);
+      expect(await record.readString('$name/record/record.json'), '{"id":1}');
+      expect(await record.readBytesIfPresent('$name/record/archive.json'), isNull);
+      await expectLater(record.readBytes('$name/record/archive.json'), throwsA(isA<FileSystemException>()));
+    });
+
+    test('answers for a directory beneath it, and not for a file or nothing', () async {
+      final store = await OpfsDirectory.open(root, name);
+      expect(await store.isDirectory('$name/journal/v1/slot'), isTrue);
+      expect(await store.isDirectory('$name/journal/v1/other'), isFalse);
+      expect(await store.isDirectory('$name/archive_journal/v1/slot'), isFalse);
+      expect(await store.isDirectory('$name/record/record.json'), isFalse);
+      expect(await store.isDirectory(name), isTrue);
+    });
+
+    test('a directory that was not there when opened has nothing beneath it', () async {
+      final missing = await OpfsDirectory.open(root, '$name/missing');
+      expect(await missing.isDirectory('$name/missing'), isFalse);
+      expect(await missing.readBytesIfPresent('$name/missing/record.json'), isNull);
+      await expectLater(missing.readBytes('$name/missing/record.json'), throwsA(isA<FileSystemException>()));
+    });
+
+    test('a directory removed after it was opened has nothing beneath it', () async {
+      final record = await OpfsDirectory.open(root, '$name/record');
+      final store = await OpfsDirectory.open(root, name);
+      await dir.removeEntry('record', web.FileSystemRemoveOptions(recursive: true)).toDart;
+      await dir.removeEntry('journal', web.FileSystemRemoveOptions(recursive: true)).toDart;
+      expect(await record.readBytesIfPresent('$name/record/record.json'), isNull);
+      await expectLater(record.readBytes('$name/record/record.json'), throwsA(isA<FileSystemException>()));
+      expect(await store.isDirectory('$name/journal/v1/slot'), isFalse);
+    });
+
+    test('refuses a path that is not beneath it', () async {
+      final record = await OpfsDirectory.open(root, '$name/record');
+      await expectLater(record.readBytesIfPresent('$name/other/record.json'), throwsArgumentError);
+      await expectLater(record.isDirectory(name), throwsArgumentError);
+    });
+
+    // A remembering directory is what one record publication asks and changes the store through: it reaches a
+    // directory it walked to before from the handle it held, so a directory it removed has to be forgotten, or the
+    // publication's next look at that name is answered from a handle to a directory that is gone.
+    test('remembering: a directory removed through it is gone to it, and one made again under the name is written '
+        'and read through it', () async {
+      final store = (await OpfsDirectory.open(root, name)).remembering();
+      expect(await store.readBytesIfPresent('$name/record/record.json'), '{"id":1}'.codeUnits);
+
+      await store.delete('$name/record', recursive: true);
+      expect(await store.isDirectory('$name/record'), isFalse);
+      expect(await store.exists('$name/record'), isFalse);
+      expect(await store.readBytesIfPresent('$name/record/record.json'), isNull);
+
+      // The step a handle kept past its removal gets wrong in this browser: the lookups through it are refused, which
+      // reads as "not there" and happens to be right, but a create that starts from it makes nothing.
+      await store.createDir('$name/record', recursive: true);
+      expect(await store.isDirectory('$name/record'), isTrue);
+      await store.writeString('$name/record/record.json', '{"id":2}');
+      expect(await store.readString('$name/record/record.json'), '{"id":2}');
+      // Read past the remembering directory, from the origin root: the write landed in the directory on disk.
+      final onDisk = await (await _child(dir, 'record')).getFileHandle('record.json').toDart;
+      expect(await readOpfsFile(onDisk), '{"id":2}'.codeUnits);
+    });
+
+    // What a sync read asks of one record, through the data root it resolves once: the record's file in each of the two
+    // stores, the one store holding it, and whether a file is there where the directory above it is not.
+    test('remembering: from a directory above two stores, a file in one is read and the same name in the other is '
+        'absent, and a file exists only where it is', () async {
+      await _write(await _child(await _child(dir, 'active'), 'r1'), 'record.json', '{"id":"r1"}'.codeUnits);
+      await _child(dir, 'archive');
+      final data = (await OpfsDirectory.open(root, name)).remembering();
+      expect(await data.readBytesIfPresent('$name/active/r1/record.json'), '{"id":"r1"}'.codeUnits);
+      expect(await data.readBytesIfPresent('$name/archive/r1/record.json'), isNull);
+      expect(await data.exists('$name/active/r1/record.json'), isTrue);
+      expect(await data.exists('$name/archive/r1/record.json'), isFalse);
+      expect(await data.exists('$name/active/r1/merges_in_progress.json'), isFalse);
+      expect(await data.readString('$name/active/r1/record.json'), '{"id":"r1"}');
+    });
+
+    test('remembering: a directory that was not there when opened is made by a change beneath it', () async {
+      final missing = (await OpfsDirectory.open(root, '$name/missing')).remembering();
+      await missing.createDir('$name/missing/desired', recursive: true);
+      await missing.writeString('$name/missing/desired/record.json', '{"id":3}');
+      final onDisk = await (await _child(await _child(dir, 'missing'), 'desired')).getFileHandle('record.json').toDart;
+      expect(await readOpfsFile(onDisk), '{"id":3}'.codeUnits);
+    });
+
+    // The adapter the web backend writes through walks from the origin root for every call, so a walk that would not
+    // create fails every first write of a record on web.
+    test('from the origin root: a file is written and read beneath directories that were not there', () async {
+      final vfs = WebVfs();
+      await vfs.createDir('$name/fresh/desired', recursive: true);
+      await vfs.writeString('$name/fresh/desired/record.json', '{"id":4}');
+      expect(await vfs.readString('$name/fresh/desired/record.json'), '{"id":4}');
+      final onDisk = await (await _child(await _child(dir, 'fresh'), 'desired')).getFileHandle('record.json').toDart;
+      expect(await readOpfsFile(onDisk), '{"id":4}'.codeUnits);
+    });
   });
 }

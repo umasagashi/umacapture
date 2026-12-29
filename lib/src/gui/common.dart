@@ -8,7 +8,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '/const.dart';
 import '/src/core/sentry_util.dart';
 import '/src/core/utils.dart';
 import '/src/gui/toast.dart';
@@ -70,16 +72,85 @@ class ListCard extends StatelessWidget {
   }
 }
 
+/// A translated sentence with links inline: each `{name}` marker in [text] whose name is a key of [links] becomes
+/// that link's label, so the word order stays the translation's. A marker with no entry in [links] is left as text.
+///
+/// **The tap lives on an [InkWell] in a [WidgetSpan], not on a [TapGestureRecognizer] inside the span.** A span
+/// takes no part in focus traversal, so a recognizer-only link is unreachable from the keyboard. The [Semantics]
+/// link flag and the [MergeSemantics] around it make each title arrive at assistive technology as one focusable
+/// link. Underlined and in the primary colour, which is how the app's text links are drawn.
+class LinkedText extends StatelessWidget {
+  final String text;
+  final Map<String, ({String label, Uri url})> links;
+
+  const LinkedText(this.text, {super.key, required this.links});
+
+  WidgetSpan _link(ThemeData theme, ({String label, Uri url}) link) {
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.baseline,
+      baseline: TextBaseline.alphabetic,
+      child: MergeSemantics(
+        child: Semantics(
+          link: true,
+          child: InkWell(
+            onTap: () => launchUrl(link.url),
+            borderRadius: BorderRadius.circular(4),
+            // The hand on every platform, not the ink's default (the plain arrow off the web): this is a link,
+            // not a button, and the hand is how a reader is told the title is live.
+            mouseCursor: SystemMouseCursors.click,
+            child: Text(
+              link.label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.primary,
+                decoration: TextDecoration.underline,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final spans = <InlineSpan>[];
+    text.splitMapJoin(
+      RegExp(r"\{(\w+)\}"),
+      onMatch: (match) {
+        final link = links[match[1]];
+        spans.add(link == null ? TextSpan(text: match[0]) : _link(theme, link));
+        return "";
+      },
+      onNonMatch: (part) {
+        spans.add(TextSpan(text: part));
+        return "";
+      },
+    );
+    return Text.rich(TextSpan(children: spans), style: theme.textTheme.bodyMedium);
+  }
+}
+
+/// The content width of the pages that are lists of setting rows (the settings and account tabs). It is where
+/// Material 3 puts the boundary between medium and expanded windows, so on a wide window those rows keep the
+/// shape they have on a medium one instead of stretching a label and its switch to opposite edges.
+const settingsPageMaxContentWidth = 840.0;
+
 class ListTilePageRootWidget extends ConsumerStatefulWidget {
   final List<Widget> children;
   final EdgeInsetsGeometry? margin;
   final double? gap;
+
+  /// The widest the content may grow; beyond it the content stays centred and the extra width becomes side
+  /// space. Null lets the content span the page.
+  final double? maxContentWidth;
 
   const ListTilePageRootWidget({
     super.key,
     required this.children,
     this.margin = const EdgeInsets.all(8),
     this.gap = 8,
+    this.maxContentWidth,
   });
 
   @override
@@ -101,13 +172,28 @@ class _ListTilePageRootWidgetState extends ConsumerState<ListTilePageRootWidget>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final children = widget.gap == null
+        ? widget.children
+        : widget.children.insertSeparator(SizedBox(height: widget.gap)).toList();
+    final maxContentWidth = widget.maxContentWidth;
+    if (maxContentWidth == null) {
+      return Scaffold(
+        body: ListView(padding: widget.margin, controller: _scrollController, children: children),
+      );
+    }
+    // The side space is padding of the list itself rather than a box around it, so the whole page still scrolls
+    // and the scrollbar stays at the page's edge.
     return Scaffold(
-      body: ListView(
-        padding: widget.margin,
-        controller: _scrollController,
-        children: widget.gap == null
-            ? widget.children
-            : widget.children.insertSeparator(SizedBox(height: widget.gap)).toList(),
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final margin = (widget.margin ?? EdgeInsets.zero).resolve(Directionality.of(context));
+          final side = ((constraints.maxWidth - margin.horizontal - maxContentWidth) / 2).clamp(0.0, double.infinity);
+          return ListView(
+            padding: margin.add(EdgeInsets.symmetric(horizontal: side)),
+            controller: _scrollController,
+            children: children,
+          );
+        },
       ),
     );
   }
@@ -851,6 +937,10 @@ class CardDialog extends ConsumerStatefulWidget {
   /// false. Leave false for content that uses `Expanded`/`Flexible` (the common
   /// case): such content must be placed directly under the dialog's `Column`, as
   /// a `SingleChildScrollView` cannot host an `Expanded` child.
+  ///
+  /// The dialog insets this content on all four sides, so callers add no margin
+  /// of their own around it. Content placed directly (this false) gets no inset:
+  /// it fills the space between the bars and lays out its own edges.
   final bool scrollableContent;
 
   const CardDialog({
@@ -867,6 +957,13 @@ class CardDialog extends ConsumerStatefulWidget {
   @override
   ConsumerState<CardDialog> createState() => _CardDialogState();
 }
+
+/// The title's start padding, which is also the side inset of self-sizing content so the two line up. It equals the
+/// Material 3 default for `ListTile`, written out because the content needs the value and the default is private.
+const double _titleStartPadding = 16;
+
+/// The space above and below self-sizing content, between it and the title and bottom bars.
+const double _contentVerticalPadding = 16;
 
 class _CardDialogState extends ConsumerState<CardDialog> {
   final ScrollController _controller = ScrollController();
@@ -895,6 +992,7 @@ class _CardDialogState extends ConsumerState<CardDialog> {
         children: [
           if (title != null)
             ListTile(
+              contentPadding: const EdgeInsetsDirectional.only(start: _titleStartPadding, end: 24),
               tileColor: theme.colorScheme.tertiary,
               shape: Border(bottom: BorderSide(color: theme.dividerColor)),
               title: Text(title, style: theme.textTheme.titleLarge?.copyWith(color: theme.colorScheme.onTertiary)),
@@ -949,15 +1047,35 @@ class _CardDialogState extends ConsumerState<CardDialog> {
             // Only for content that sizes itself; `Expanded`/`Flexible` content
             // cannot live inside a `SingleChildScrollView`, so it uses the
             // direct-placement branch below.
+            //
+            // The content spans the card's width and is inset by the title's
+            // start padding, so its text starts where the title's text does
+            // and callers add no padding of their own. The end inset mirrors
+            // the start rather than the title's end padding, which makes room
+            // for the close button the content does not have. Above and below,
+            // the inset keeps the content off the title and bottom bars.
             Flexible(
-              child: Scrollbar(
-                controller: _controller,
-                child: SingleChildScrollView(controller: _controller, child: widget.content),
+              child: SizedBox(
+                width: double.infinity,
+                child: Scrollbar(
+                  controller: _controller,
+                  child: SingleChildScrollView(
+                    controller: _controller,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: _titleStartPadding,
+                      vertical: _contentVerticalPadding,
+                    ),
+                    child: widget.content,
+                  ),
+                ),
               ),
             ),
           if (!widget.usePageView && !widget.scrollableContent) widget.content,
+          // The bar spans the card's full width, so its divider runs edge to edge whatever the width of
+          // the actions inside it. A dialog with no actions passes no [bottom] and gets no bar.
           if (widget.bottom != null)
             Container(
+              width: double.infinity,
               decoration: BoxDecoration(
                 border: Border(top: BorderSide(color: theme.dividerColor)),
               ),
@@ -1460,6 +1578,162 @@ class _DialogLayerState extends ConsumerState<DialogLayer> {
           ),
         ],
       ],
+    );
+  }
+}
+
+/// A settings-style single choice: the chosen label centred in a box over a bottom rule, which opens a menu of
+/// [values]. Not bound to a provider, so a setting of the device, a column's commit-on-OK field and a value the
+/// server holds all show the same control.
+///
+/// [selected] null shows an empty box. [itemTooltip] gives each entry a tooltip, and [disabledTooltip] the reason an
+/// entry in [disabled] cannot be chosen. [tooltip] is the whole button's; empty (the default) shows none. [enabled]
+/// false makes the button inert; greying it is the caller's [Disabled].
+class ChoiceDropdown<T> extends StatelessWidget {
+  final List<T> values;
+  final T? selected;
+  final String Function(T) label;
+  final String Function(T)? itemTooltip;
+  final Set<T> disabled;
+  final String Function(T)? disabledTooltip;
+  final String tooltip;
+  final bool enabled;
+  final TextStyle? style;
+  final ValueChanged<T> onSelected;
+
+  const ChoiceDropdown({
+    super.key,
+    required this.values,
+    required this.selected,
+    required this.label,
+    this.itemTooltip,
+    this.disabled = const {},
+    this.disabledTooltip,
+    this.tooltip = "",
+    this.enabled = true,
+    this.style,
+    required this.onSelected,
+  });
+
+  Widget _entry(T value) {
+    final text = Text(label(value));
+    final message = disabled.contains(value) ? disabledTooltip?.call(value) : itemTooltip?.call(value);
+    return SizedBox(
+      width: double.infinity,
+      child: message == null ? text : Tooltip(message: message, child: text),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final selected = this.selected;
+    return PopupMenuButton<T>(
+      tooltip: tooltip,
+      enabled: enabled,
+      initialValue: selected,
+      itemBuilder: (context) => [
+        for (final value in values)
+          PopupMenuItem<T>(value: value, enabled: !disabled.contains(value), child: _entry(value)),
+      ],
+      onSelected: onSelected,
+      // No `alignment` on the Container: one with an alignment expands to fill the parent's bounded constraints, which
+      // makes a ListTile trailing consume the whole tile width. The Text centres the label, and the minWidth lets the
+      // box grow with a longer label instead of wrapping it.
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(width: 1, color: theme.colorScheme.onSurface)),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 100),
+          child: Text(selected == null ? "" : label(selected), textAlign: TextAlign.center, style: style),
+        ),
+      ),
+    );
+  }
+}
+
+/// Where the project can be reached: one line per destination of [links], in their order.
+///
+/// Shared by the "このサイトについて" card (the dashboard's `AboutGroup`) and the sync confirmation's declined face,
+/// so the destinations live in one list and both places change with it.
+///
+/// The link labels are brand names and are deliberately **not** translated. The URLs are [Const]'s, which are the
+/// ones the README publishes.
+class ContactLinks extends StatelessWidget {
+  const ContactLinks({super.key});
+
+  /// The three destinations, in the order they are listed.
+  static final links = <({String label, String url})>[
+    (label: "GitHub", url: Const.githubUrl),
+    (label: "Discord", url: Const.discordUrl),
+    (label: "X", url: Const.xUrl),
+  ];
+
+  /// One bullet: the service's name, then its address as an ordinary web link.
+  ///
+  /// **The URL itself is the link text**, rather than a labelled button, so the reader sees where
+  /// they are going before they go — the same thing a browser's status bar would tell them, which an
+  /// app has no equivalent of. Underlined and in the primary colour, which is how the app's other
+  /// two text links are drawn.
+  ///
+  /// One paragraph per line (a rich [Text], not a Row of two Texts): a long address then wraps
+  /// inside the line instead of overflowing the card on a narrow window.
+  ///
+  /// **The tap lives on an [InkWell], not on a [TapGestureRecognizer] inside the span.** A span
+  /// takes no part in focus traversal, so a recognizer-only link is unreachable for anyone driving
+  /// the web build from the keyboard — and this card is the first-time visitor's only route to the
+  /// project. The ink covers the whole bullet line rather than just the address, which also gives
+  /// the pointer a target that does not require hitting the text exactly; the [Semantics] link flag
+  /// and the [MergeSemantics] around it are what make the line arrive at assistive technology as one
+  /// focusable link carrying its own address, instead of a button beside a separate run of text.
+  static Widget _link(BuildContext context, ({String label, String url}) link) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text("•"),
+          const SizedBox(width: 8),
+          Expanded(
+            child: MergeSemantics(
+              child: Semantics(
+                link: true,
+                child: InkWell(
+                  onTap: () => launchUrl(Uri.parse(link.url)),
+                  borderRadius: BorderRadius.circular(4),
+                  // The hand cursor tells the reader that the address is a link on every platform.
+                  // InkWell's adaptive cursor shows a plain arrow on desktop, so the link sets it explicitly.
+                  mouseCursor: SystemMouseCursors.click,
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(text: "${link.label}: "),
+                        TextSpan(
+                          text: link.url,
+                          style: TextStyle(color: theme.colorScheme.primary, decoration: TextDecoration.underline),
+                        ),
+                      ],
+                    ),
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [for (final link in links) _link(context, link)],
     );
   }
 }

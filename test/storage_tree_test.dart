@@ -141,7 +141,9 @@ const _groupDescriptions = <StorageGroupId, String>{
   // sentence said only the second.
   StorageGroupId.quarantine: '読み込めなくなったウマ娘のデータや、保存の途中で残ったデータの退避先',
   StorageGroupId.retired: '処理の途中で残ったファイル',
-  StorageGroupId.metadata: 'キャプチャ済みウマ娘に付けたメモやレーティング、「統合しない」を選んだ統合候補などのメタデータ',
+  // Reworded on 2026-10-22, and approved in that wording: the group holds sync's record of the list it last agreed
+  // on as well.
+  StorageGroupId.metadata: 'キャプチャ済みウマ娘に付けたメモやレーティング、統合、同期情報の控えなどのメタデータ',
   StorageGroupId.modules: '画像認識のためのモデルとラベル',
   StorageGroupId.settings: 'アプリのすべての設定',
   StorageGroupId.temp: 'アプリが処理の途中で生成する一時ファイル',
@@ -877,12 +879,12 @@ void main() {
     for (final name in storageBoxNames) {
       expect(find.byKey(storageBoxRowKey(name)), findsOneWidget, reason: name);
     }
-    // And there are eight of them, which is the number of settings stores the
+    // And there are nine of them, which is the number of settings stores the
     // synthetic node was specified to list and the
     // count stage 4e's value-rendering rules were derived against. A ninth is not
     // a failure of this screen, but it is a fact that has to be looked at rather
     // than absorbed silently.
-    expect(storageBoxNames.length, 8);
+    expect(storageBoxNames.length, 9);
 
     // Stage 4e: the row opens the store. Asserted as the row's own callback and
     // not by driving a tap, because what the dialog then shows is not this

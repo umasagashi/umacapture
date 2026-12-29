@@ -5,6 +5,9 @@ import 'package:collection/collection.dart';
 import 'package:dart_mappable/dart_mappable.dart';
 import 'package:version/version.dart';
 
+import '/src/chara_detail/record_body.dart';
+import '/src/chara_detail/record_notes.dart';
+import '/src/chara_detail/record_quarantine_ledger.dart';
 import '/src/core/json_adapter.dart';
 import '/src/core/fs/fs_backend.dart';
 import '/src/core/path_entity.dart';
@@ -261,10 +264,11 @@ const String absentValueLabel = "-";
 
 /// Sentinel `trainer_id` for records whose owner is unknown.
 ///
-/// A friend's record captured from the player's own game exposes no recoverable
-/// trainer id, so it is stored with this nil UUID rather than the capturing
-/// player's id. Only externally shared/imported friend records carry the
-/// friend's real id. Mirrors `kUnknownTrainerId` in the native recognizer.
+/// Neither a friend's record captured from the player's own game nor one
+/// imported from a share link carries a recoverable trainer id, so both are
+/// stored with this nil UUID rather than the capturing or importing player's
+/// id, which would misattribute the record's ownership. Mirrors
+/// `kUnknownTrainerId` in the native recognizer.
 const String unknownTrainerId = "00000000-0000-0000-0000-000000000000";
 
 /// The record format this build reads and writes, as `metadata.format_version`.
@@ -292,6 +296,26 @@ class Metadata extends JsonEquatable with MetadataMappable {
   final int? relationBonus;
   final RecordType? recordType;
 
+  /// The images the body was read from ([RecordBinding]), or null where it is not worked out yet. A capture writes
+  /// none; it is placed ([placeOnRecord]) the first time the record needs it, and goes with the body after that.
+  final RecordBinding? binding;
+
+  /// Where the game screen falls on each form of the images the body was read from ([RecordGeometry]), or null where
+  /// it is not worked out yet. Worked out and placed with the [binding], in the same write, and kept by every write
+  /// of the body after that.
+  final RecordGeometry? geometry;
+
+  /// The name of the record's icon, `trainee.jpg` — the SHA-256 (64 lowercase hex digits) of its bytes, cut from the
+  /// factor image —, or null where the record has none or it is not worked out yet. Worked out and placed with the
+  /// [binding], in the same write; a body write over a record whose binding is worked out names the icon the
+  /// recognizer left with it.
+  final String? icon;
+
+  /// When the body was written ([valueWriteTime]), in milliseconds since the epoch, or null for a body written
+  /// before bodies carried a time — older than any body written with one. Only a body write sets it
+  /// ([composeBodyWrite], and a merge that changes the body); placing a value on the record leaves it.
+  final int? bodyWrittenAt;
+
   const Metadata(
     this.formatVersion,
     this.region,
@@ -303,6 +327,10 @@ class Metadata extends JsonEquatable with MetadataMappable {
     this.strategy,
     this.relationBonus,
     this.recordType,
+    this.binding,
+    this.geometry,
+    this.icon,
+    this.bodyWrittenAt,
   );
 
   @override
@@ -316,7 +344,119 @@ class Metadata extends JsonEquatable with MetadataMappable {
     stage,
     strategy,
     relationBonus,
+    binding,
+    geometry,
+    icon,
+    bodyWrittenAt,
   ];
+}
+
+/// The binding of a record's body to the images it was read from, as `metadata.binding`: for each of the three
+/// images, the SHA-256 (64 lowercase hex digits) of its PNG and of its reduced JPEG, or null where that one is not
+/// known. A null value writes no key, which the sync server reads the same as null.
+///
+/// Two bindings disagree when a field both know holds two values ([agreesWith]); else they are one binding, and
+/// together they know what either knows ([mergedWith]).
+@MappableClass(caseStyle: CaseStyle.snakeCase, ignoreNull: true)
+class RecordBinding extends JsonEquatable with RecordBindingMappable {
+  final String? skillPng;
+  final String? skillJpeg;
+  final String? factorPng;
+  final String? factorJpeg;
+  final String? campaignPng;
+  final String? campaignJpeg;
+
+  const RecordBinding({
+    this.skillPng,
+    this.skillJpeg,
+    this.factorPng,
+    this.factorJpeg,
+    this.campaignPng,
+    this.campaignJpeg,
+  });
+
+  List<String?> get _fields => [skillPng, skillJpeg, factorPng, factorJpeg, campaignPng, campaignJpeg];
+
+  /// Whether no field both this and [other] know holds two values.
+  bool agreesWith(RecordBinding other) {
+    final mine = _fields;
+    final theirs = other._fields;
+    for (var i = 0; i < mine.length; i++) {
+      if (mine[i] != null && theirs[i] != null && mine[i] != theirs[i]) return false;
+    }
+    return true;
+  }
+
+  /// Whether this and [other] name one image file alike: a field both know holds one value.
+  bool namesAnImageOf(RecordBinding other) {
+    final mine = _fields;
+    final theirs = other._fields;
+    for (var i = 0; i < mine.length; i++) {
+      if (mine[i] != null && mine[i] == theirs[i]) return true;
+    }
+    return false;
+  }
+
+  /// Each field as this knows it, else as [other] does. Of two that disagree, this one's value stands.
+  RecordBinding mergedWith(RecordBinding other) => RecordBinding(
+    skillPng: skillPng ?? other.skillPng,
+    skillJpeg: skillJpeg ?? other.skillJpeg,
+    factorPng: factorPng ?? other.factorPng,
+    factorJpeg: factorJpeg ?? other.factorJpeg,
+    campaignPng: campaignPng ?? other.campaignPng,
+    campaignJpeg: campaignJpeg ?? other.campaignJpeg,
+  );
+
+  @override
+  List<Object?> properties() => _fields;
+}
+
+final _shallowEncoding = EncodingOptions(shallow: true);
+
+/// Where the game screen falls on each image a record's body was read from, as `metadata.geometry`: for each of the
+/// three images, the `intersection` of its geometry file `<image>.json` (the rectangle of the image the capture's
+/// screen covers, its corners `top_left` and `bottom_right`, as the native pipeline writes them) for its PNG and for
+/// its reduced JPEG, or null where that one is not known. A file is in the coordinates of the form it is held beside,
+/// and a reduced JPEG's is made from the PNG's by a rounding that does not go back, so the two forms are two fields,
+/// as they are in a [RecordBinding]. A null value writes no key.
+///
+/// The geometry goes with the images, not with what was read from them: it is no part of whether two bodies are the
+/// same. Of two that disagree, the one [mergedWith] is called on stands, field by field.
+@MappableClass(caseStyle: CaseStyle.snakeCase, ignoreNull: true)
+class RecordGeometry extends JsonEquatable with RecordGeometryMappable {
+  final Map<String, dynamic>? skillPng;
+  final Map<String, dynamic>? skillJpeg;
+  final Map<String, dynamic>? factorPng;
+  final Map<String, dynamic>? factorJpeg;
+  final Map<String, dynamic>? campaignPng;
+  final Map<String, dynamic>? campaignJpeg;
+
+  const RecordGeometry({
+    this.skillPng,
+    this.skillJpeg,
+    this.factorPng,
+    this.factorJpeg,
+    this.campaignPng,
+    this.campaignJpeg,
+  });
+
+  /// Each field as this knows it, else as [other] does.
+  RecordGeometry mergedWith(RecordGeometry other) => RecordGeometry(
+    skillPng: skillPng ?? other.skillPng,
+    skillJpeg: skillJpeg ?? other.skillJpeg,
+    factorPng: factorPng ?? other.factorPng,
+    factorJpeg: factorJpeg ?? other.factorJpeg,
+    campaignPng: campaignPng ?? other.campaignPng,
+    campaignJpeg: campaignJpeg ?? other.campaignJpeg,
+  );
+
+  /// [toMap] without walking into the fields: each already holds the JSON it was read as, which encodes as itself, so
+  /// the two give the same JSON. A sync list encodes a body's geometry on every row each time it encodes the list,
+  /// where [toMap]'s walk through each value of each field is most of what the row costs.
+  Map<String, dynamic> toShallowMap() => RecordGeometryMapper.ensureInitialized().encodeMap(this, _shallowEncoding);
+
+  @override
+  List<Object?> properties() => [skillPng, skillJpeg, factorPng, factorJpeg, campaignPng, campaignJpeg];
 }
 
 /// Outcome of attempting to load a single record directory.
@@ -332,7 +472,10 @@ sealed class RecordLoadResult {
 class RecordLoaded extends RecordLoadResult {
   final CharaDetailRecord record;
 
-  const RecordLoaded(this.record);
+  /// What the record's directory holds beside its `record.json`, read with it.
+  final RecordNotes notes;
+
+  const RecordLoaded(this.record, {required this.notes});
 }
 
 /// The record could not be decoded and its directory was quarantined.
@@ -402,6 +545,50 @@ final class RecordIdMismatch implements Exception {
 /// Single source of truth shared by [CharaDetailRecord.traineeIconPath] and the
 /// source-agnostic `traineeIconPathIn` helper in storage.dart.
 const traineeIconFileName = "trainee.jpg";
+
+/// The attributes of a record that tell one trained character from another: two records whose
+/// identities are equal are the same character ([CharaDetailRecord.isSameChara]).
+///
+/// A partial view: it leaves out what a record holds besides the trained character — its id, its
+/// metadata, the support cards, the family, the races.
+///
+/// `==` must stay an equivalence relation, and equal identities must have equal [factors]:
+/// `findEnhancementCandidates` numbers the identities of a record set by comparing each with one
+/// representative per identity among the records with the same factors, so a comparison with a
+/// tolerance would make it miss exact duplicates.
+final class CharaIdentity {
+  const CharaIdentity(this.trainee, this.evaluationValue, this.status, this.aptitudes, this.skills, this.factors);
+
+  final Character trainee;
+  final int evaluationValue;
+  final CharacterStatus status;
+  final AptitudeSet aptitudes;
+  final List<Skill> skills;
+  final FactorSet factors;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    if (other is! CharaIdentity) {
+      return false;
+    }
+    const DeepCollectionEquality equality = DeepCollectionEquality();
+    return [
+      trainee == other.trainee,
+      evaluationValue == other.evaluationValue,
+      status == other.status,
+      aptitudes == other.aptitudes,
+      equality.equals(skills, other.skills),
+      factors == other.factors,
+    ].everyIn();
+  }
+
+  // The members' own hash is by identity ([JsonEquatable]), so only the plain values are hashed.
+  @override
+  int get hashCode => Object.hash(evaluationValue, skills.length, factors.self.length);
+}
 
 // ignoreNull keeps persisted record.json byte-compatible with the native writer,
 // which omits empty optionals. Without it, toMap() would emit optional fields as
@@ -506,26 +693,40 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
   /// ([loadUpgradingSyncReadUnlocked] / [loadAsyncUnlocked]) persists the upgrade.
   static RecordLoadResult load(DirectoryPath directory) {
     try {
-      final content = directory.filePath("record.json").readAsStringSync();
-      return RecordLoaded(_decodeStored(directory, content).upgraded);
+      final (:content, :notes) = _readFilesSync(directory);
+      return RecordLoaded(_decodeStored(directory, content).upgraded, notes: notes);
     } catch (exception, stackTrace) {
       return _quarantineOnFailure(directory, exception, stackTrace);
     }
   }
 
-  /// [load] for a caller that holds the store's root scope, which also persists a format upgrade.
+  /// [load] for a caller that holds the store's root scope, which also persists a format upgrade and
+  /// composes a recognizer result that is waiting ([composeRecognizedSyncUnlocked]).
   ///
   /// The desktop bulk scan runs this on its worker isolates: they read and decode synchronously, and
   /// the root scope the scan holds on the UI isolate is what excludes every other writer of the record,
   /// the same way it covers the quarantine move a decode failure performs here.
+  ///
+  /// A result waiting in `recognized.json` is a record the recognizer finished and no arrival has
+  /// composed yet — a capture that landed while the store was rebuilding, or one cut short by a crash —
+  /// so it is composed here rather than read as a record without its `record.json`. A result that cannot
+  /// be composed is left in place, and the record is then loaded as it stands.
   static Future<RecordLoadResult> loadUpgradingSyncReadUnlocked(DirectoryPath directory) async {
-    final ({CharaDetailRecord stored, CharaDetailRecord upgraded}) decoded;
     try {
-      decoded = _decodeStored(directory, directory.filePath("record.json").readAsStringSync());
+      composeRecognizedSyncUnlocked(directory);
+    } catch (exception, stackTrace) {
+      logger.e("Failed to compose the recognizer's result for ${directory.name}.", exception, stackTrace);
+    }
+    final ({CharaDetailRecord stored, CharaDetailRecord upgraded}) decoded;
+    final RecordNotes notes;
+    try {
+      final files = _readFilesSync(directory);
+      decoded = _decodeStored(directory, files.content);
+      notes = files.notes;
     } catch (exception, stackTrace) {
       return _quarantineOnFailure(directory, exception, stackTrace);
     }
-    return _persistUpgradeUnlocked(directory, decoded);
+    return _persistUpgradeUnlocked(directory, decoded, notes);
   }
 
   /// Asynchronous counterpart of [load] for the web/main-isolate loader.
@@ -560,12 +761,45 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
   /// is published over itself upgraded before it is returned ([_persistUpgradeUnlocked]).
   static Future<RecordLoadResult> loadAsyncUnlocked(DirectoryPath directory) async {
     final ({CharaDetailRecord stored, CharaDetailRecord upgraded}) decoded;
+    final RecordNotes notes;
     try {
-      decoded = _decodeStored(directory, await directory.filePath("record.json").readAsString());
+      final files = await _readFiles(directory);
+      decoded = _decodeStored(directory, files.content);
+      notes = files.notes;
     } catch (exception, stackTrace) {
       return _quarantineOnFailureAsyncUnlocked(directory, exception, stackTrace);
     }
-    return _persistUpgradeUnlocked(directory, decoded);
+    return _persistUpgradeUnlocked(directory, decoded, notes);
+  }
+
+  /// The files of the record in [directory] a load reads, all of them here: its `record.json`, and what the
+  /// directory holds beside it ([readRecordNotesIn]). Throws where `record.json` cannot be read.
+  ///
+  /// The directory is resolved once and the three files are read from it ([DirectoryPath.open]): on web each read by
+  /// path walks OPFS from the root, and a scan reads every record. Nothing between the three reads can replace the
+  /// directory, because every caller holds the record's lock, which every writer of the record takes.
+  static Future<({String content, RecordNotes notes})> _readFiles(DirectoryPath directory) async {
+    final opened = await directory.open();
+    return (
+      content: await opened.readAsString(directory.filePath("record.json")),
+      notes: await readRecordNotesIn(opened, directory),
+    );
+  }
+
+  /// [_readFiles] on the synchronous file API (io only), where a read by path is one call into the operating system
+  /// and there is no walk to save, so each file is read by its path.
+  static ({String content, RecordNotes notes}) _readFilesSync(DirectoryPath directory) =>
+      (content: directory.filePath("record.json").readAsStringSync(), notes: readRecordNotesSync(directory));
+
+  /// Whether the `record.json` [content] reads as the record [id] — what a loader would load rather than quarantine.
+  static bool readsAs(String content, String id) {
+    try {
+      final stored = CharaDetailRecordMapper.fromJson(content);
+      stored.upgradeFormat();
+      return stored.id == id;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Decodes the `record.json` [content] read from [directory], and upgrades it to [recordFormatVersion].
@@ -592,10 +826,11 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
   static Future<RecordLoadResult> _persistUpgradeUnlocked(
     DirectoryPath directory,
     ({CharaDetailRecord stored, CharaDetailRecord upgraded}) decoded,
+    RecordNotes notes,
   ) async {
     final upgraded = decoded.upgraded;
     if (identical(upgraded, decoded.stored)) {
-      return RecordLoaded(upgraded);
+      return RecordLoaded(upgraded, notes: notes);
     }
     try {
       await replaceRecordJsonUnlocked(directory, upgraded.toRecordJsonBytes());
@@ -603,15 +838,53 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
     } catch (error, stackTrace) {
       logger.e("Record ${directory.name} could not be upgraded on disk.", error, stackTrace);
     }
-    return RecordLoaded(upgraded);
+    return RecordLoaded(upgraded, notes: notes);
   }
 
   /// The file [replaceRecordJsonUnlocked] writes before renaming it over `record.json`.
   ///
   /// One fixed name, so a file an interrupted replacement left behind is overwritten and renamed away by
-  /// the next one. Nothing reads it as a record: a record is its directory's `record.json`. The native
-  /// recognizer stages its own `record.json` write under the same name (`io_util::replace`).
+  /// the next one. Nothing reads it as a record: a record is its directory's `record.json`.
   static const recordJsonReplacementName = "record.json.part";
+
+  /// The file the native recognizer writes its result to in a record's directory, last and by replacement.
+  ///
+  /// Only the app writes `record.json`. The recognizer's result is not a record: its being there is the
+  /// fact that a recognition finished and the result waits to be composed into `record.json`
+  /// ([composeRecognizedSyncUnlocked]).
+  static const recognizedJsonName = "recognized.json";
+
+  /// Composes the recognizer's result waiting in [directory] into its `record.json` ([composeBodyWrite]),
+  /// and does nothing when there is none.
+  ///
+  /// `recognized.json` is removed only after `record.json` holds the result — written now, or found to
+  /// hold the same body already — so a composition that throws leaves the result where it was, and running
+  /// this again over a directory it has finished changes nothing. That is what lets each desktop entry a
+  /// result can reach first call it: the capture merge, a re-recognition's arrival and the store scan,
+  /// whichever comes first composes and the others read the record.
+  ///
+  /// Synchronous, for the desktop capture merge, which has to finish inside the stream-delivery microtask.
+  /// The caller holds [directory]'s record lock or the store's root scope, or is that merge.
+  static void composeRecognizedSyncUnlocked(DirectoryPath directory) {
+    final recognizedFile = directory.filePath(recognizedJsonName);
+    if (!recognizedFile.existsSync()) {
+      return;
+    }
+    final recognized = fromRecordJson(recognizedFile.readAsStringSync());
+    validateDirectoryId(directory, recognized);
+    final recordFile = directory.filePath("record.json");
+    final stored = recordFile.existsSync() ? _decodeStored(directory, recordFile.readAsStringSync()).upgraded : null;
+    final icon = directory.filePath(traineeIconFileName);
+    final composed = composeBodyWrite(
+      stored,
+      recognized,
+      icon: recordIconName(icon.existsSync() ? icon.readAsBytesSync() : null),
+    );
+    if (composed != null) {
+      replaceRecordJsonSyncUnlocked(directory, composed.toRecordJsonBytes());
+    }
+    recognizedFile.deleteSync();
+  }
 
   /// Replaces [directory]'s `record.json` with [bytes] so that a crash at any point leaves the old file or
   /// the new one whole, never a torn one the next scan would quarantine. Every app write that changes a
@@ -760,7 +1033,9 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
     for (var n = 1; destination.existsSync(); n++) {
       destination = quarantineRoot / "${name}_$n";
     }
-    return directory.moveSyncSafe(destination);
+    final moved = directory.moveSyncSafe(destination);
+    if (moved != null) noteQuarantineOriginSync(directory, moved);
+    return moved;
   }
 
   /// Asynchronous counterpart of [_quarantineOnFailure], for a caller which
@@ -821,7 +1096,9 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
     for (var n = 1; await destination.exists(); n++) {
       destination = quarantineRoot / "${name}_$n";
     }
-    return directory.moveAsyncSafe(destination);
+    final moved = await directory.moveAsyncSafe(destination);
+    if (moved != null) await noteQuarantineOrigin(directory, moved);
+    return moved;
   }
 
   /// Decodes a `record.json` body and upgrades it to [recordFormatVersion], for a reader that is not one
@@ -868,6 +1145,10 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
         m.strategy,
         m.relationBonus,
         m.recordType,
+        m.binding,
+        m.geometry,
+        m.icon,
+        m.bodyWrittenAt,
       ),
       trainee,
       evaluationValue,
@@ -890,22 +1171,15 @@ class CharaDetailRecord extends JsonEquatable with CharaDetailRecordMappable {
     );
   }
 
-  /// This record as the `record.json` bytes the native recognizer writes: UTF-8, 4-space indent.
+  /// This record as `record.json` bytes, in the form the native recognizer writes its result in: UTF-8,
+  /// 4-space indent.
   Uint8List toRecordJsonBytes() => utf8.encode(const JsonEncoder.withIndent('    ').convert(toMap()));
 
-  /// Determines if another record represents the same character based on key attributes.
-  /// This method partially compares only the attributes necessary for distinguishing records.
-  bool isSameChara(CharaDetailRecord other) {
-    const DeepCollectionEquality equality = DeepCollectionEquality();
-    return [
-      trainee == other.trainee,
-      evaluationValue == other.evaluationValue,
-      status == other.status,
-      aptitudes == other.aptitudes,
-      equality.equals(skills, other.skills),
-      factors == other.factors,
-    ].everyIn();
-  }
+  /// The attributes [isSameChara] compares.
+  CharaIdentity get charaIdentity => CharaIdentity(trainee, evaluationValue, status, aptitudes, skills, factors);
+
+  /// Determines if another record represents the same character based on key attributes ([charaIdentity]).
+  bool isSameChara(CharaDetailRecord other) => charaIdentity == other.charaIdentity;
 
   /// Whether this record's own self-factors could be the character [probeSelf] was read from.
   ///

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:auto_route/auto_route.dart';
+import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
@@ -63,7 +64,8 @@ class Toaster {
     ToastType.error => semantic.danger,
   };
 
-  void showToast(BuildContext context, ToastData data) {
+  /// Shows [data] and returns the toast's controller, through which a caller can withdraw it before its time.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason> showToast(BuildContext context, ToastData data) {
     final messenger = ScaffoldMessenger.of(context);
     final semantic = Theme.of(context).semantic;
     final onAccent = semantic.onAccent;
@@ -85,7 +87,7 @@ class Toaster {
         behavior: SnackBarBehavior.floating,
         dismissDirection: isNarrow ? DismissDirection.horizontal : DismissDirection.down,
         duration: duration,
-        action: isNarrow ? null : SnackBarAction(textColor: onAccent, label: 'CLOSE', onPressed: () {}),
+        action: isNarrow ? null : SnackBarAction(textColor: onAccent, label: 'toast.close'.tr(), onPressed: () {}),
         content: TextButton.icon(
           icon: Icon(iconMap[data.type], color: onAccent),
           label: Padding(
@@ -122,5 +124,6 @@ class Toaster {
       }
     });
     controller.closed.then((_) => autoDismiss?.cancel());
+    return controller;
   }
 }

@@ -11,6 +11,8 @@ import '/const.dart';
 import '/src/addon/addon_dispatcher.dart';
 import '/src/app/pages.dart';
 import '/src/app/route.dart';
+import '/src/chara_detail/record_share_session.dart' show returnedLoginProvider;
+import '/src/chara_detail/record_sync.dart';
 import '/src/core/notification_controller.dart';
 import '/src/core/platform_controller.dart';
 import '/src/core/providers.dart';
@@ -18,6 +20,7 @@ import '/src/core/utils.dart';
 import '/src/gui/addon.dart';
 import '/src/gui/chara_detail/data_table_widget.dart';
 import '/src/gui/chara_detail/storage_status_banner.dart';
+import '/src/gui/chara_detail/sync_confirm_dialog.dart';
 import '/src/gui/common.dart';
 import '/src/gui/feedback_drawer.dart';
 import '/src/gui/theme_extensions.dart';
@@ -405,6 +408,19 @@ class ApplicationWidgetState extends ConsumerState<ApplicationWidget> {
 
     // Also, start up loaders here.
     ref.read(charaDetailInitialDataLoader);
+
+    // The moments a sync round runs at, the app's start among them: the round there waits for the record stores on its
+    // own, and nothing here waits for it.
+    ref.read(recordSyncTriggersProvider);
+
+    // The toasts of a stop of the rounds (N10), heard wherever the user is.
+    ref.read(syncHaltToastsProvider);
+
+    // The confirmation a round asks before it changes the device's records, shown once no other dialog is open.
+    ref.read(syncConfirmDialogsProvider);
+
+    // The claim of a web login this page was loaded to finish; the account tab, where the login lands, tells it.
+    ref.read(returnedLoginProvider);
 
     // Rebuild this widget when requested.
     ref.listen(_applicationWidgetRebuildEventProvider, (_, _) => setState(() {}));

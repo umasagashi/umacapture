@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/misc.dart';
 import 'package:recase/recase.dart';
 
 import '/src/chara_detail/spec/base.dart';
+import '/src/chara_detail/storage.dart';
 import '/src/core/callback.dart';
 import '/src/core/utils.dart';
 import '/src/gui/common.dart';
@@ -342,9 +343,11 @@ Widget dismissForMissingRecord(RefBase ref) {
 
 /// The cancel/confirm button row shared by the record confirmation dialogs.
 ///
-/// [destructive] dialogs (delete, archive) use the error palette and gate the
-/// action behind a long-press; non-destructive ones (export) confirm on a plain
-/// tap. Cancel always dismisses the dialog.
+/// [destructive] dialogs (delete, archive) use the error palette. Whether the
+/// action is gated behind a long-press is [requireLongPress], which follows
+/// [destructive] unless given: an action that cannot be taken back but is not a
+/// deletion (publishing) asks for the long-press without the error palette.
+/// Cancel always dismisses the dialog.
 class ConfirmActionRow extends StatelessWidget {
   final RefBase dismissRef;
   final String cancelLabel;
@@ -354,6 +357,10 @@ class ConfirmActionRow extends StatelessWidget {
   final IconData confirmIcon;
   final bool destructive;
   final VoidCallback onConfirm;
+
+  /// Whether a plain press is a no-op and only a long-press confirms. Null means
+  /// "same as [destructive]".
+  final bool? requireLongPress;
 
   /// Whether the confirm button accepts input. When false the button is greyed
   /// and both tap and long-press are no-ops, e.g. until a required choice (an
@@ -382,6 +389,7 @@ class ConfirmActionRow extends StatelessWidget {
     required this.confirmIcon,
     required this.destructive,
     required this.onConfirm,
+    this.requireLongPress,
     this.enabled = true,
     this.cancelEnabled = true,
   });
@@ -389,6 +397,7 @@ class ConfirmActionRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final longPress = requireLongPress ?? destructive;
     return Row(
       mainAxisAlignment: MainAxisAlignment.end,
       children: [
@@ -412,21 +421,62 @@ class ConfirmActionRow extends StatelessWidget {
                 : null,
             icon: Icon(confirmIcon),
             label: Text(confirmLabel),
-            // Destructive actions require a deliberate long-press; a plain press
-            // is a no-op so an accidental tap cannot delete/archive. When
+            // A long-press action needs a deliberate hold; a plain press is a
+            // no-op so an accidental tap cannot delete, archive or publish. When
             // disabled, both are null so the button greys out entirely.
             onPressed: !enabled
                 ? null
-                : destructive
+                : longPress
                 ? () {}
                 : onConfirm,
-            onLongPress: enabled && destructive ? onConfirm : null,
+            onLongPress: enabled && longPress ? onConfirm : null,
           ),
         ),
       ],
     );
   }
 }
+
+/// A bulk confirmation's hold on the selection its rows were checked in.
+///
+/// **Until its press, the confirmation acts for that selection and for nothing else.** A selection can end under an
+/// open confirmation — the logged-in account or the share notes change behind it ([SelectionMode.build]) — and its
+/// rows were then picked under a state that no longer holds, so the press is refused ([withdrawn]) and the user
+/// selects anew. **From the press on, the rows are the confirmation's own**: it ends the selection itself before it
+/// starts the work ([takeOver]), and what it shows after that — a delete running or refused, a share's results and
+/// its retry — no longer answers to any selection. Asking "is a selection still in progress" instead would refuse
+/// exactly that, because every confirmation ends the selection on its own press.
+///
+/// Each confirmation's `show` reads the selection in the same turn as the rows it is handed, so the two cannot belong
+/// to different selections. A confirmation opened with no selection in progress holds none, and nothing withdraws it.
+class SelectionConfirmation {
+  Selection? _selection;
+
+  SelectionConfirmation(this._selection);
+
+  /// Whether the selection ended before this confirmation was pressed. Watched, so the confirm goes out as it ends.
+  bool withdrawn(WidgetRef ref) {
+    final selection = _selection;
+    return selection != null && !identical(ref.watch(selectionModeProvider), selection);
+  }
+
+  /// Takes the checked rows over from the selection, and ends it; false, taking nothing, when the selection already
+  /// ended. Read, not watched: a press can land after the selection ended and before [withdrawn] rebuilt the confirm,
+  /// and the caller then starts nothing. The rebuild already scheduled by that end shows the refusal.
+  bool takeOver(WidgetRef ref) {
+    final selection = _selection;
+    if (selection != null && !identical(ref.read(selectionModeProvider), selection)) {
+      return false;
+    }
+    _selection = null;
+    exitSelection(ref.base);
+    return true;
+  }
+}
+
+/// Why a [SelectionConfirmation.withdrawn] confirmation cannot be pressed: told in its body, where the other refusals
+/// are, and as its confirm's tooltip.
+String selectionEndedMessage() => "pages.chara_detail.selection_ended".tr();
 
 /// A confirmation dialog reporting a count, an optional body, and a shared
 /// cancel/confirm row.
@@ -593,44 +643,17 @@ class ChoiceFormLine<T extends Enum> extends ConsumerWidget {
     // logic mode while a single item is selected); show it greyed with the
     // selected option's disabled tooltip, matching the former chip behaviour.
     final allDisabled = values.isNotEmpty && values.every(disabledSet.contains);
-    // A single-select dropdown mirroring the settings DropdownButtonWidget: the
-    // current label sits in a bottom-bordered box that opens a popup menu.
-    final button = PopupMenuButton<T>(
-      tooltip: "",
+    final button = ChoiceDropdown<T>(
+      values: values,
+      selected: selected,
+      label: _label,
+      itemTooltip: tooltip ? _tooltip : null,
+      disabled: disabledSet,
+      // A disabled option explains why it cannot be chosen instead of what it does.
+      disabledTooltip: _disabledTooltip,
       enabled: !allDisabled,
-      initialValue: selected,
-      itemBuilder: (context) => [
-        for (final value in values)
-          PopupMenuItem<T>(
-            value: value,
-            enabled: !disabledSet.contains(value),
-            child: SizedBox(
-              width: double.infinity,
-              // A disabled option explains why it cannot be chosen instead of what it does.
-              child: disabledSet.contains(value)
-                  ? Tooltip(message: _disabledTooltip(value), child: Text(_label(value)))
-                  : tooltip
-                  ? Tooltip(message: _tooltip(value), child: Text(_label(value)))
-                  : Text(_label(value)),
-            ),
-          ),
-      ],
-      onSelected: (value) => onSelected(value),
-      // No `alignment` here: a Container with an alignment expands to fill the
-      // parent's bounded constraints, which would make the ListTile trailing
-      // consume the whole tile width. Centring is done via the Text instead, and
-      // the minWidth lives on the Text so the box still grows with longer labels.
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(width: 1, color: theme.colorScheme.onSurface)),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 100),
-          child: Text(_label(selected), textAlign: TextAlign.center, style: theme.textTheme.titleSmall),
-        ),
-      ),
+      style: theme.textTheme.titleSmall,
+      onSelected: onSelected,
     );
     return FormTile(
       title: title,

@@ -42,6 +42,10 @@ CharaDetailRecord makeRecord({required List<Factor> self}) {
     0,
     null,
     RecordType.standard,
+    null,
+    null,
+    null,
+    null,
   );
   return CharaDetailRecord(
     metadata,

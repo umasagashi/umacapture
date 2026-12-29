@@ -36,6 +36,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '/src/chara_detail/record_sync_edits.dart';
 import '/src/core/app_restart.dart';
 import '/src/core/path_entity.dart';
 import '/src/core/providers.dart';
@@ -684,6 +685,15 @@ Future<StorageDeleteReport> _deleteAndForget(
     ),
     StorageDeleteSettingsRequest() => await ref.read(settingsStoreDeleteProvider)(claim),
   };
+  // What the user deleted here of what sync carries — records, the quarantine shelf's records ([N15-22]), ratings and
+  // memos — is an edit of it.
+  if (group.id
+      case StorageGroupId.activeRecords ||
+          StorageGroupId.archivedRecords ||
+          StorageGroupId.quarantine ||
+          StorageGroupId.metadata when report.deleted.isNotEmpty) {
+    ref.read(syncLocalEditsProvider.notifier).edited();
+  }
   switch (request) {
     case StorageDeletePathsRequest(:final targets):
       // Resolved once and handed to every derivation below. They are projections
@@ -834,6 +844,8 @@ String _failureClauseKey(StorageDeleteFailureReason reason) => switch (reason) {
 String? _retentionClauseKey(StorageDeleteRetentionReason reason) => switch (reason) {
   StorageDeleteRetentionReason.blockedBySurvivor => null,
   StorageDeleteRetentionReason.setAsideByThisDelete => 'pages.storage.delete.cause_set_aside',
+  StorageDeleteRetentionReason.holdsRemovalTimes => 'pages.storage.delete.cause_holds_removal_times',
+  StorageDeleteRetentionReason.identifiesShelfRecord => 'pages.storage.delete.cause_identifies_shelf_record',
 };
 
 /// What a retained row says about itself, under the path.
@@ -846,6 +858,9 @@ String? _retentionClauseKey(StorageDeleteRetentionReason reason) => switch (reas
 String? _retentionDetail(StorageDeleteRetentionReason reason) => switch (reason) {
   StorageDeleteRetentionReason.blockedBySurvivor => null,
   StorageDeleteRetentionReason.setAsideByThisDelete => 'pages.storage.delete.retention_reason.set_aside'.tr(),
+  StorageDeleteRetentionReason.holdsRemovalTimes => 'pages.storage.delete.retention_reason.holds_removal_times'.tr(),
+  StorageDeleteRetentionReason.identifiesShelfRecord =>
+    'pages.storage.delete.retention_reason.identifies_shelf_record'.tr(),
 };
 
 /// What a delete left behind, path by path.

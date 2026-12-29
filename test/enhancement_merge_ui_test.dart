@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:umacapture/src/chara_detail/chara_detail_record.dart';
 import 'package:umacapture/src/chara_detail/enhancement_merge.dart';
 import 'package:umacapture/src/chara_detail/factor_enhancement.dart';
+import 'package:umacapture/src/chara_detail/record_sync.dart' show syncOnProvider;
 import 'package:umacapture/src/chara_detail/spec/loader.dart';
 import 'package:umacapture/src/chara_detail/storage.dart';
 import 'package:umacapture/src/core/path_entity.dart';
@@ -70,7 +71,7 @@ class _Calls {
     needsReload: false,
   );
   EnhancementDismissOutcome dismissed = EnhancementDismissOutcome.dismissed;
-  MergedIds? merged = (ids: const [], metadataDefaults: null);
+  Map<String, MergeDefaults>? inProgress = const {};
   EnhancementMergeChoices? lastChoices;
   String? lastKeptContentId;
 
@@ -97,9 +98,9 @@ class _Calls {
       return dismissed;
     },
     resolveInheritance: () async => log.add('resolve'),
-    readMerged: (recordId) async {
+    readMergesInProgress: (recordId) async {
       await markerGate?.future;
-      return merged;
+      return inProgress;
     },
   );
 }
@@ -179,6 +180,7 @@ ProviderContainer _container({
   LongReadKind kind = LongReadKind.liveCapture,
   Map<String, String>? memo,
   Map<String, double>? rating,
+  bool syncOn = false,
 }) {
   final container = ProviderContainer.test(
     overrides: [
@@ -204,6 +206,7 @@ ProviderContainer _container({
       imageSizeContainerProvider.overrideWith((ref, path) async => null),
       previewImagePathsProvider.overrideWith((ref, path) async => const PreviewImagePaths()),
       predictionAvailableProvider.overrideWith((ref, path) async => false),
+      syncOnProvider.overrideWithValue(syncOn),
     ],
   );
   if (held.isNotEmpty) {
@@ -691,7 +694,7 @@ void main() {
       // The marker is the record that the user already said they are the same, so the
       // dismissal is gone and the content side is not theirs to move any more.
       final pair = _pair(enhanced: null);
-      final unfinished = _Calls()..merged = (ids: ['newer'], metadataDefaults: null);
+      final unfinished = _Calls()..inProgress = {'newer': _settingsDefaults};
       final container = _container(calls: unfinished, records: pair.records);
       await _pump(
         tester,
@@ -739,7 +742,7 @@ void main() {
       tester,
     ) async {
       final pair = _pair();
-      final calls = _Calls()..merged = (ids: ['newer'], metadataDefaults: null);
+      final calls = _Calls()..inProgress = {'newer': _settingsDefaults};
       await _pump(
         tester,
         _container(calls: calls, records: pair.records),
@@ -764,16 +767,14 @@ void main() {
       for (final MapEntry(key: direction, value: (identical, contentFromOlder, enhancedIsOlder, expected))
           in directions.entries) {
         final calls = _Calls()
-          ..merged = (
-            ids: ['newer'],
-            metadataDefaults: (
-              retiredId: 'newer',
+          ..inProgress = {
+            'newer': (
               route: EnhancementMergeRoute.settings,
               identical: identical,
               contentFromOlder: contentFromOlder,
               enhancedIsOlder: enhancedIsOlder,
             ),
-          );
+          };
         await _pump(
           tester,
           _container(
@@ -818,16 +819,7 @@ void main() {
       };
       for (final MapEntry(key: label, value: (route, rating, memoPick, ratingPick)) in cases.entries) {
         final calls = _Calls()
-          ..merged = (
-            ids: ['newer'],
-            metadataDefaults: (
-              retiredId: 'newer',
-              route: route,
-              identical: false,
-              contentFromOlder: false,
-              enhancedIsOlder: false,
-            ),
-          );
+          ..inProgress = {'newer': (route: route, identical: false, contentFromOlder: false, enhancedIsOlder: false)};
         await _pump(
           tester,
           _container(
@@ -1022,6 +1014,21 @@ void main() {
       expect(find.byType(TraineeIcon), findsNWidgets(2), reason: 'no icon outside the cards');
     });
 
+    testWidgets('N16: with sync on, the intro adds that the images of the record not kept leave this device', (
+      tester,
+    ) async {
+      final pair = _pair(olderEvaluation: 12000, newerEvaluation: 12000);
+      await _pump(
+        tester,
+        _container(calls: _Calls(), records: pair.records, syncOn: true),
+        EnhancementMergeDialog(candidate: pair.candidate, route: EnhancementMergeRoute.settings),
+      );
+      expect(
+        tester.widget<Text>(find.byKey(const Key('enhancement_merge_intro'))).data,
+        '${appSentenceAt('$_tr.intro')}\n${appSentenceAt('$_tr.intro_synced')}',
+      );
+    });
+
     testWidgets('no card is headed older / newer; icon, evaluation and preview are centred on lines of '
         'their own, and the toggle spans the card', (tester) async {
       final pair = _pair(olderEvaluation: 12000, newerEvaluation: 12000);
@@ -1087,6 +1094,22 @@ void main() {
       older = tester.getRect(find.byKey(const Key('enhancement_merge_card_older')));
       newer = tester.getRect(find.byKey(const Key('enhancement_merge_card_newer')));
       expect(newer.top, greaterThan(older.bottom), reason: 'stacked');
+    });
+
+    testWidgets('a paste of 201 characters into the typed memo leaves it within the limit (S-03)', (tester) async {
+      final pair = _pair();
+      await _pump(
+        tester,
+        _container(calls: _Calls(), records: pair.records, memo: {'older': 'from older', 'newer': 'from newer'}),
+        EnhancementMergeDialog(candidate: pair.candidate, route: EnhancementMergeRoute.settings),
+      );
+      await tester.tap(find.byKey(const Key('enhancement_merge_memo_${_memoKey}_free')));
+      await tester.pumpAndSettle();
+      final field = find.byKey(const Key('enhancement_merge_memo_$_memoKey'));
+      await tester.enterText(field, 'x' * (memoLengthLimit + 1));
+      await tester.pump();
+      final text = tester.widget<TextField>(field).controller!.text;
+      expect(text.runes.length, lessThanOrEqualTo(memoLengthLimit), reason: text);
     });
 
     testWidgets('a column opens its record preview over the dialog, which keeps what was typed', (tester) async {
@@ -2330,3 +2353,11 @@ void main() {
     });
   });
 }
+
+/// The relation a first run on the settings tab records for a pair whose newer side is enhanced.
+const MergeDefaults _settingsDefaults = (
+  route: EnhancementMergeRoute.settings,
+  identical: false,
+  contentFromOlder: false,
+  enhancedIsOlder: false,
+);

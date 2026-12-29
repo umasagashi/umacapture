@@ -14,8 +14,11 @@ import 'package:material_symbols_icons/symbols.dart';
 import '/src/chara_detail/chara_detail_record.dart';
 import '/src/chara_detail/enhancement_merge.dart';
 import '/src/chara_detail/factor_enhancement.dart';
+import '/src/chara_detail/record_sync.dart' show syncOnProvider;
+import '/src/chara_detail/record_sync_edits.dart';
 import '/src/chara_detail/spec/base.dart';
 import '/src/chara_detail/spec/loader.dart';
+import '/src/chara_detail/spec/memo.dart' show MemoLengthFormatter, memoLengthCounter;
 import '/src/chara_detail/storage.dart';
 import '/src/core/path_entity.dart';
 import '/src/core/providers.dart';
@@ -78,7 +81,7 @@ typedef EnhancementMergeActions = ({
   merge,
   Future<EnhancementDismissOutcome> Function(EnhancementCandidate candidate) dismiss,
   Future<void> Function() resolveInheritance,
-  Future<MergedIds?> Function(String recordId) readMerged,
+  Future<Map<String, MergeDefaults>?> Function(String recordId) readMergesInProgress,
 });
 
 final enhancementMergeActionsProvider = Provider<EnhancementMergeActions>((ref) {
@@ -92,12 +95,21 @@ final enhancementMergeActionsProvider = Provider<EnhancementMergeActions>((ref) 
           effects: enhancementMergeEffects(ref.read(containerRefProvider)),
         ),
     dismiss: (candidate) => ref.read(enhancementDismissalStoreProvider).dismiss(candidate),
-    resolveInheritance: () => ref
-        .read(charaDetailRecordStorageLoaderProvider.notifier)
-        .resolveAllInheritance(effects: inheritanceResolutionDeclaration(ref.read(containerRefProvider))),
-    readMerged: (recordId) async {
+    resolveInheritance: () async {
+      try {
+        await ref
+            .read(charaDetailRecordStorageLoaderProvider.notifier)
+            .resolveAllInheritance(effects: inheritanceResolutionDeclaration(ref.read(containerRefProvider)));
+      } finally {
+        // The settings tile is this action's only caller, so this is the user's resolution and not a round's (which
+        // calls `resolveAllInheritance` itself). It rewrites records' bodies and parents, which a round sends, and
+        // a run that threw can already have persisted part of that.
+        if (ref.mounted) ref.read(syncLocalEditsProvider.notifier).edited();
+      }
+    },
+    readMergesInProgress: (recordId) async {
       final directory = recordDirectoryOf(ref, recordId);
-      return directory == null ? (ids: const <String>[], metadataDefaults: null) : await readMergedIds(directory);
+      return directory == null ? const <String, MergeDefaults>{} : await readMergesInProgress(directory);
     },
   );
 });
@@ -245,11 +257,11 @@ class _EnhancementMergeDialogState extends ConsumerState<EnhancementMergeDialog>
   bool? _unfinished;
 
   /// The relation the first run of this unfinished merge resolved its memo and rating defaults
-  /// from, as its marker records it; null when there is no such run or the marker carries none.
+  /// from, as the older record's merges in progress record it; null when there is no such run.
   ///
   /// The merge re-run resolves its defaults from the same relation, so prefilling from it is what
   /// keeps the fields showing the values the merge writes.
-  MergedIds? _marker;
+  MergeDefaults? _marker;
 
   /// The selection the user made, or null while they made none and [_defaultSelection] applies.
   ///
@@ -281,7 +293,7 @@ class _EnhancementMergeDialogState extends ConsumerState<EnhancementMergeDialog>
   }
 
   Future<void> _readMarker() async {
-    final merged = await ref.read(enhancementMergeActionsProvider).readMerged(widget.candidate.olderId);
+    final inProgress = await ref.read(enhancementMergeActionsProvider).readMergesInProgress(widget.candidate.olderId);
     if (!mounted) {
       return;
     }
@@ -289,8 +301,8 @@ class _EnhancementMergeDialogState extends ConsumerState<EnhancementMergeDialog>
     // (`refusedStorageUnreadable`), and offering the choice for a state nobody could read is the
     // direction that loses content.
     _moveKeptSide(() {
-      _unfinished = merged == null || merged.ids.contains(widget.candidate.newerId);
-      _marker = merged;
+      _marker = inProgress?[widget.candidate.newerId];
+      _unfinished = inProgress == null || _marker != null;
     });
   }
 
@@ -420,54 +432,55 @@ class _EnhancementMergeDialogState extends ConsumerState<EnhancementMergeDialog>
         closeButtonTooltip: "$tr_merge.close_tooltip".tr(),
         closeButtonEnabled: !_running,
         usePageView: false,
-        content: Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (unfinished)
-                  _Note(key: const Key('enhancement_merge_unfinished'), text: "$tr_merge.unfinished".tr()),
-                Text("$tr_merge.intro".tr(), key: const Key('enhancement_merge_intro')),
-                const SizedBox(height: 12),
-                // A pair with no factor difference is stated once for both cards, not once per card.
-                if (noFactorDifference)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(
-                      "$tr_merge.no_factor_difference".tr(),
-                      key: const Key('enhancement_merge_no_factor_difference'),
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
-                LayoutBuilder(
-                  builder: (context, constraints) => constraints.maxWidth >= _sideBySideWidth
-                      ? IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              for (final (i, c) in cards(fillHeight: true).indexed) ...[
-                                if (i > 0) const SizedBox(width: 12),
-                                Expanded(child: c),
-                              ],
-                            ],
-                          ),
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final (i, c) in cards(fillHeight: false).indexed) ...[
-                              if (i > 0) const SizedBox(height: 12),
-                              c,
-                            ],
-                          ],
-                        ),
-                ),
-                const SizedBox(height: 16),
-                ..._metadataRows(olderSide, newerSide, identical, enabled: metadataEditable),
-              ],
+        // The content sizes itself (side by side, the two cards only match each other's height), so the
+        // dialog scrolls and insets it.
+        scrollableContent: true,
+        content: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (unfinished) _Note(key: const Key('enhancement_merge_unfinished'), text: "$tr_merge.unfinished".tr()),
+            // N16: where sync is on, the images of the record the user does not keep leave this device.
+            Text(
+              ["$tr_merge.intro".tr(), if (ref.watch(syncOnProvider)) "$tr_merge.intro_synced".tr()].join('\n'),
+              key: const Key('enhancement_merge_intro'),
             ),
-          ),
+            const SizedBox(height: 12),
+            // A pair with no factor difference is stated once for both cards, not once per card.
+            if (noFactorDifference)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  "$tr_merge.no_factor_difference".tr(),
+                  key: const Key('enhancement_merge_no_factor_difference'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            LayoutBuilder(
+              builder: (context, constraints) => constraints.maxWidth >= _sideBySideWidth
+                  ? IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final (i, c) in cards(fillHeight: true).indexed) ...[
+                            if (i > 0) const SizedBox(width: 12),
+                            Expanded(child: c),
+                          ],
+                        ],
+                      ),
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final (i, c) in cards(fillHeight: false).indexed) ...[
+                          if (i > 0) const SizedBox(height: 12),
+                          c,
+                        ],
+                      ],
+                    ),
+            ),
+            const SizedBox(height: 16),
+            ..._metadataRows(olderSide, newerSide, identical, enabled: metadataEditable),
+          ],
         ),
         bottom: Row(
           children: [
@@ -559,11 +572,10 @@ class _EnhancementMergeDialogState extends ConsumerState<EnhancementMergeDialog>
   /// A key neither side holds is left out: there is nothing to choose, and the merge keeps the
   /// absence without being asked.
   List<Widget> _metadataRows(_Side older, _Side newer, bool identical, {required bool enabled}) {
-    final recorded = _marker?.metadataDefaults;
-    final defaults = _unfinished == true && recorded != null && recorded.retiredId == newer.id
+    final recorded = _marker;
+    final MergeDefaults defaults = _unfinished == true && recorded != null
         ? recorded
         : (
-            retiredId: newer.id,
             route: widget.route,
             identical: identical,
             contentFromOlder: _contentFromOlder,
@@ -988,6 +1000,8 @@ class _MemoFieldState extends State<_MemoField> {
       controller: _controller,
       enabled: widget.enabled,
       decoration: InputDecoration(isDense: true, labelText: widget.title),
+      inputFormatters: const [MemoLengthFormatter()],
+      buildCounter: memoLengthCounter(_controller),
       onChanged: (value) => widget.onChanged(value.isEmpty ? null : value),
     );
   }

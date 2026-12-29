@@ -7,22 +7,23 @@
 // over temp directories seeded with synthetic record.json files.
 //
 // Run: .fvm/flutter_sdk/bin/flutter test test/storage_archive_inheritance_test.dart
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:umacapture/src/chara_detail/record_body.dart';
+import 'package:umacapture/src/chara_detail/record_notes.dart';
 import 'package:umacapture/src/chara_detail/chara_detail_record.dart';
 import 'package:umacapture/src/chara_detail/storage.dart';
 import 'package:umacapture/src/core/fs/fs_backend.dart';
-import 'package:umacapture/src/core/fs/fs_backend_io.dart';
 import 'package:umacapture/src/core/mapper_init.dart';
 import 'package:umacapture/src/core/path_entity.dart';
 import 'package:umacapture/src/core/platform_controller.dart';
 import 'package:umacapture/src/core/providers.dart';
 import 'package:umacapture/src/core/version_check.dart';
 
+import 'support/held_write_fs_backend.dart';
 import 'support/record_write_effects_fixture.dart';
 import 'support/records.dart';
 import 'support/settling.dart';
@@ -59,6 +60,40 @@ void main() {
   String? parentOnDisk(DirectoryPath storeDir, String id, int slot) {
     final map = jsonDecode(File('${(storeDir / id).path}/record.json').readAsStringSync()) as Map<String, dynamic>;
     return (map['metadata']['record_id'] as Map)['parent$slot'] as String?;
+  }
+
+  RecordBodyImages imagesOnDisk(DirectoryPath storeDir, String id) {
+    final m = CharaDetailRecord.fromRecordJson(File('${(storeDir / id).path}/record.json').readAsStringSync()).metadata;
+    return (binding: m.binding, geometry: m.geometry, icon: m.icon);
+  }
+
+  // Places the binding of the archived record [id] the way a sync round's binding stage does: on disk and in what the
+  // archive store serves, without publishing it. Returns what the placement wrote.
+  Future<RecordBodyImages> placeBindingUnpublished(
+    ProviderContainer container,
+    DirectoryPath archiveDir,
+    String id,
+  ) async {
+    final archive = container.read(charaDetailArchiveStorageLoaderProvider.notifier);
+    await placeRecordBindingsUnlocked(container.read(containerRefProvider), [archiveDir / id], publish: false);
+    final placed = imagesOnDisk(archiveDir, id);
+    expect(placed.binding, isNotNull, reason: 'precondition: no binding was placed');
+    expect(
+      archive.getBy(id: id)?.metadata.binding,
+      placed.binding,
+      reason: 'precondition: the store does not serve it',
+    );
+    expect(
+      container
+          .read(charaDetailArchiveStorageLoaderProvider)
+          .requireValue
+          .firstWhere((e) => e.id == id)
+          .metadata
+          .binding,
+      isNull,
+      reason: 'precondition: the binding was published, so nothing is held unpublished',
+    );
+    return placed;
   }
 
   // resolveAllInheritance is fire-and-forget on every platform: it publishes the
@@ -108,6 +143,8 @@ void main() {
     await container.read(charaDetailArchiveStorageLoaderProvider.future);
 
     expect(parentOnDisk(activeDir, 'child-active', 1), isNull, reason: 'precondition: starts unlinked');
+    // The archived child the run writes back is in the middle of a sync round's binding stage.
+    final placed = await placeBindingUnpublished(container, archiveDir, 'child-archive');
 
     active.resolveAllInheritance(effects: inheritanceResolutionEffects(container));
     await settleInheritanceResolution(container);
@@ -116,14 +153,16 @@ void main() {
     expect(parentOnDisk(activeDir, 'child-active', 1), 'parent-archive');
     expect(active.getBy(id: 'child-active')!.metadata.recordId.parent1, 'parent-archive');
 
-    // Archived child's own record.json was rewritten with its resolved parent.
+    // Archived child's own record.json was rewritten with its resolved parent, over the binding placed on it.
     expect(parentOnDisk(archiveDir, 'child-archive', 1), 'parent-archive2');
+    expect(imagesOnDisk(archiveDir, 'child-archive'), placed, reason: 'the write-back dropped the placed binding');
     final archInMemory = container
         .read(charaDetailArchiveStorageLoaderProvider)
         .asData!
         .value
         .firstWhere((e) => e.id == 'child-archive');
     expect(archInMemory.metadata.recordId.parent1, 'parent-archive2');
+    expect(archInMemory.metadata.binding, placed.binding);
   });
 
   test('resolveAllInheritance completes only after both stores have been written', () async {
@@ -142,7 +181,7 @@ void main() {
 
     // Holds the one write that belongs to the archive store, so "is the run still going?" can be
     // asked at a moment when the archive write is the only thing outstanding.
-    final gate = _HeldWrite((archiveDir / 'child-archive').filePath('record.json').path);
+    final gate = HeldWriteFsBackend((archiveDir / 'child-archive').filePath('record.json').path);
     fsBackend = gate;
 
     final container = makeContainer(root);
@@ -200,7 +239,7 @@ void main() {
     // The attempt the core announced; a duplicate verdict is reported for the attempt on screen only.
     container.read(charaDetailCaptureStateProvider.notifier).started('newly-captured');
 
-    active.add(captured);
+    active.add(captured, notes: RecordNotes.none);
 
     expect(newDir.existsSync(), isFalse, reason: 'duplicate capture dir deleted');
     expect(active.length, lengthBefore, reason: 'duplicate not added to the active set');
@@ -223,14 +262,18 @@ void main() {
     await container.read(charaDetailRecordStorageLoaderProvider.future);
     await container.read(charaDetailArchiveStorageLoaderProvider.future);
 
+    // The archived child is in the middle of a sync round's binding stage.
+    final placed = await placeBindingUnpublished(container, archiveDir, 'child-archive');
+
     final captured = makeRecord(id: 'parent', card: 10, self: const [Factor(1, 1)]);
     writeRecord(activeDir, captured); // the recognizer drops the dir before add()
 
     // The desktop capture path, which writes synchronously.
-    active.add(captured);
+    active.add(captured, notes: RecordNotes.none);
 
     expect(parentOnDisk(activeDir, 'child-active', 1), 'parent');
     expect(parentOnDisk(archiveDir, 'child-archive', 1), 'parent');
+    expect(imagesOnDisk(archiveDir, 'child-archive'), placed, reason: 'the write-back dropped the placed binding');
   });
 
   test('resolveAllInheritance keeps active->archive links when the archive failed to load', () async {
@@ -283,29 +326,5 @@ class _FailingArchiveStorage extends CharaDetailArchiveStorage {
   @override
   Future<List<CharaDetailRecord>> build() async {
     throw StateError('archive load failed');
-  }
-}
-
-/// Suspends the write of one file until [release] is called, and behaves as the real filesystem
-/// everywhere else. A record.json is replaced by renaming a staged file over it, so the rename onto
-/// [heldPath] is the moment its contents change, and the one held.
-class _HeldWrite extends IoFsBackend {
-  _HeldWrite(this.heldPath);
-
-  final String heldPath;
-  final Completer<void> _gate = Completer<void>();
-
-  /// Whether the held write has been reached and is waiting.
-  bool held = false;
-
-  void release() => _gate.complete();
-
-  @override
-  Future<void> rename(String source, String destination) async {
-    if (destination == heldPath) {
-      held = true;
-      await _gate.future;
-    }
-    return super.rename(source, destination);
   }
 }

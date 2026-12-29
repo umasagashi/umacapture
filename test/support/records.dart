@@ -53,6 +53,10 @@ CharaDetailRecord makeRecord({
     0,
     relationBonus,
     recordType,
+    null,
+    null,
+    null,
+    null,
   );
   return CharaDetailRecord(
     metadata,
