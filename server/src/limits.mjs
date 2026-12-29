@@ -376,7 +376,8 @@ export const SYNC_DAILY_READ_ROWS = 50_000_000;
  * That is about 49.9 million, so raising any of these limits takes lowering another. It is an estimate,
  * not a bound: it leaves out the rows forgetLeftovers deletes (sync_refs.mjs), the reports and the
  * switches of a list's visibility, none of which a row limit counts. No limit here caps the bill; the
- * billing guard closes the site once the spend it has observed reaches its budget.
+ * billing guard blocks requests to the site once the spend it has observed reaches its budget, and the
+ * hourly run goes on after that.
  */
 export const SYNC_DAILY_ROWS = 600_000;
 

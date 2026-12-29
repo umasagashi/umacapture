@@ -326,10 +326,12 @@ turns sync on after it (item 7).
 
 1. **Google stays in Testing.** The OAuth consent screen keeps the publishing status Testing for
    the whole production test. That does not keep other people out: Google exempts an app that asks
-   only for `openid` and the email address, as this one does, from the list of test users. What
-   keeps logins closed is `SHARING_ENABLED` `"false"`. In production and brand verification come last
-   (item 9): the review requires the home page to link to the privacy policy, and
-   `https://umacapture.com/privacy/` is published only by a production deployment.
+   only for `openid` and the email address, as this one does, from the list of test users. From
+   item 6 on, anyone who opens the site can log in, and an account made then stays. To test with
+   logins closed, commit `SHARING_ENABLED` `"false"` in item 3 as well, and `"true"` when logins are
+   to open. In production and brand verification come last (item 9): the review requires the home
+   page to link to the privacy policy, and `https://umacapture.com/privacy/` is published only by a
+   production deployment.
 2. **Count the old shares, and stop unless there are none.** Read the production D1's
    `records`:
 
@@ -1250,7 +1252,9 @@ Worker.
   reaches stage A ($8) in 14 days. Production using up every daily limit for 31 days is estimated at
   about $30, against stage A at $32. That is an estimate, not a guarantee: it assumes about 20 ms of
   CPU a sync request and leaves out page views, and the guard's window is a day longer than the
-  billing period. If stage A closes on ordinary use, raise the base.
+  billing period. If stage A closes on ordinary use, a higher base does not reopen it: reopen this
+  period with `close production` and `open production` ("When something has closed"), and raise the
+  base for the periods after it.
 - **Staging** (`Es`) is closed outside a test window. `open staging` opens one with its own
   allowance, for at most 8 hours; staging closes at the window's end, and trips at the allowance.
 - **When the guard cannot measure** — Analytics does not answer or leaves out some of the guard's
