@@ -1191,7 +1191,8 @@ test's own requests do. Keep windows as short as the test.
 
 ## The billing guard
 
-The billing guard stops the account's Workers and D1 charges with no one acting. Its Worker,
+The billing guard blocks requests to the site, with no one acting, once the Workers and D1 spend it has
+observed reaches a budget. The cron runs, its own and the web Worker's, go on after that. Its Worker,
 `umacapture-guard` (`server/guard/`, configured by `server/wrangler.guard.jsonc`), runs every minute
 from its Cron trigger, measures the account's usage and keeps one WAF custom rule of the
 `umacapture.com` zone, **rule G**, open only as far as it has proven that usage complete and within
