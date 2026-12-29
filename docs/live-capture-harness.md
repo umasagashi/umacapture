@@ -184,7 +184,7 @@ ordering and the byte-exact serialisation are the golden suite's by construction
 **What is read is not the golden suite's.** A golden holds the recognizer's result, the
 `recognized.json` a CLI run leaves. The app composes that file into `record.json` and deletes it, so
 `collect_app_records` reads `record.json` and takes out the `metadata` fields the app adds that no
-golden states. `APP_METADATA_KEYS` in `scenario_run.py` is the list, with what writes each. Any other
+golden states. `APP_METADATA_KEYS` in `tool/stored_record.py` is the list, with what writes each. Any other
 field stays in the comparison: a field added to the app's `Metadata` makes every scenario whose
 records carry it a mismatch until someone decides whether it belongs in that list or in the goldens.
 

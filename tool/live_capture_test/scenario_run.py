@@ -44,7 +44,7 @@ Normalisation is NOT reimplemented. `native/test/integration/run.py` is imported
 captured_date, recognizer_version), the record sort order and the exact serialisation are the golden
 suite's by construction and cannot drift from it. Only the reading differs, in `collect_app_records`:
 the goldens hold the recognizer's `recognized.json`, which the app composes into `record.json` and
-deletes, so what the app stores is that result plus the fields in APP_METADATA_KEYS.
+deletes, so what the app stores is that result plus the fields `tool/stored_record.py` lists.
 """
 
 from __future__ import annotations
@@ -62,6 +62,9 @@ from pathlib import Path
 # Single source of truth for the scratch data root and the harness's own path: the runner must
 # look for the records exactly where the harness told the app to write them.
 import app_drive_run
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stored_record import recognized_part  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -108,25 +111,6 @@ PER_CLIP_FIELDS = ("clip", "stops", "range_seconds")
 # expect.status as the scenario writes it -> the capture status the app reports.
 EXPECTED_STATUS = {"succeeded": "succeeded", "already_captured": "alreadyCaptured", "failed": "failed"}
 LINK_SLOTS = ("parent1", "parent2")
-
-# The `metadata` fields of a stored record.json that the app writes beside the recognizer's result
-# and no golden states. This is the one list of them; any other field a golden does not have stays in
-# the comparison and is a mismatch, so a field added to the app's `Metadata`
-# (lib/src/chara_detail/chara_detail_record.dart) fails the scenarios until it is judged here.
-#
-# Two more things the app places are deliberately NOT here, because they are judged:
-# `relation_bonus` (the multi-clip goldens state it) and the parent slots of `record_id`
-# (`normalize` drops the key, and `expect_links` reads it off the raw file).
-APP_METADATA_KEYS = (
-    # When the body was written. Set by `composeBodyWrite` as recognized.json is composed.
-    "body_written_at",
-    # The hashes of the images the body was read from, where the game screen falls on them, and the
-    # hash of trainee.jpg. A capture writes none; `placeOnRecord` places the three together the first
-    # time they are needed, which in a scenario is the merge (`_bound` in enhancement_merge.dart).
-    "binding",
-    "geometry",
-    "icon",
-)
 
 
 class ScenarioError(Exception):
@@ -771,7 +755,7 @@ def collect_app_records(golden_suite, scratch: Path) -> list[dict]:
 
     The app's counterpart of the golden suite's `collect_records`, which reads the `recognized.json`
     a CLI run leaves. The app leaves none: it composes each into `record.json`, so that is read here
-    and APP_METADATA_KEYS, and nothing else, is taken back out of it.
+    and the fields the app adds, and nothing else, are taken back out of it (`recognized_part`).
 
     A record that cannot be read in that form raises ScenarioError naming the file: it says nothing
     about what was recognised, so it is not a mismatch.
@@ -779,9 +763,7 @@ def collect_app_records(golden_suite, scratch: Path) -> list[dict]:
     records = []
     for path in (scratch / "storage" / "chara_detail" / "active").glob("*/record.json"):
         try:
-            record = golden_suite.normalize(json.loads(path.read_text(encoding="utf-8")))
-            for key in APP_METADATA_KEYS:
-                record["metadata"].pop(key, None)
+            record = recognized_part(golden_suite, json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
             raise ScenarioError(f"stored record {path} cannot be read: {type(error).__name__}: {error}") from error
         records.append(record)
