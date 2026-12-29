@@ -288,20 +288,42 @@ netstat -ano | findstr ":57391"                     # no output (findstr exits 1
     `build/windows/x64/runner/umacapture.dir/Debug/` and building again linked. The cause was not
     determined.
 * **The player**: the harness runs it from the hard-wired directory `native/cmake-build-release`
-  (`BUILD` in `app_drive_run.py`, and `run_mimic.cmd`), so it is rebuilt **in place** there, not in
-  the fresh directory of stage 3. That directory's `CMakeFiles/rules.ninja` carries the Japanese
-  `msvc_deps_prefix`, so ninja may not know which headers the player depends on (§7, trap 5) and an
-  incremental build can skip a needed recompile. Force it with a script launched through `cmd`
-  (§7, traps 1–2), the vcvars matching the cache (trap 4):
+  (`BUILD` in `app_drive_run.py`, and `run_mimic.cmd`), so it is built there, not in the fresh
+  directory of stage 3. First look up which toolset that directory was configured with, and whether
+  it is still installed (PowerShell):
+
+  ```powershell
+  Select-String 'CMAKE_CXX_COMPILER:' native\cmake-build-release\CMakeCache.txt   # …/MSVC/<version>/bin/…
+  Get-ChildItem "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC" -Name
+  ```
+
+  **The cache exists and its `<version>` is listed**: rebuild **in place**. A directory configured
+  without `VSLANG=1033` carries the Japanese `msvc_deps_prefix` in `CMakeFiles/rules.ninja`, so ninja
+  may not know which headers the player depends on (§7, trap 5) and an incremental build can skip a
+  needed recompile. Force it with a script launched through `cmd` (§7, traps 1–2), giving vcvars the
+  `<version>` from the cache (trap 4):
 
   ```bat
   @echo off
   set VSLANG=1033
-  call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.51 >nul
+  call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=<version> >nul
   cd /d C:\Projects\umacapture\native\cmake-build-release
   cmake . || exit /b 1
   ninja -t clean umacapture_mimic_player
   cmake --build . --target umacapture_mimic_player -- -v
+  ```
+
+  **There is no `native/cmake-build-release`, or its `<version>` is not listed** (a Visual Studio
+  update can replace the toolset): it is a build output, so delete it if it is there and configure it
+  anew with the default toolset, again from a script launched through `cmd`:
+
+  ```bat
+  @echo off
+  set VSLANG=1033
+  call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
+  cd /d C:\Projects\umacapture\native
+  cmake -G Ninja -S . -B cmake-build-release -DCMAKE_BUILD_TYPE=Release || exit /b 1
+  cmake --build cmake-build-release --target umacapture_mimic_player -- -v
   ```
 
   The verbose output shows `[1/2]` compiling `tool\mimic_player\mimic_player.cpp` and `[2/2]` the
@@ -480,9 +502,11 @@ One table per stage, then the findings.
    nothing and returns 0 (`native-cli-dev`, *Trap: launching `cmd` from Git Bash silently does
    nothing*).
 3. **`native/wasm/build.sh` loses `uv`** after sourcing `emsdk_env.sh` (§3, 2.3).
-4. **The vcvars must match the toolset the CMake cache recorded** — VS 18, MSVC 14.51.36231 for
-   `native/cmake-build-release`. Another vcvars produces unresolved symbols that look like a code
-   problem (`docs/live-capture-harness.md`, *Prerequisites*).
+4. **The vcvars must match the toolset the CMake cache recorded** — the `<version>` in its
+   `CMAKE_CXX_COMPILER` path (§5.2 looks it up for `native/cmake-build-release`). Another
+   vcvars produces unresolved symbols that look like a code problem (`docs/live-capture-harness.md`,
+   *Prerequisites*). A `-vcvars_ver` that is not installed does not stop the script: `vcvars64.bat`
+   returned 0 and left `VCToolsVersion` empty.
 5. **A Japanese `cl` prints its include notes in Japanese**, and a ninja that does not recognise
    them records no header dependencies, so a header-only edit rebuilds nothing and a green result
    measured nothing new. Configure fresh directories with `VSLANG=1033` (§4) and force the player

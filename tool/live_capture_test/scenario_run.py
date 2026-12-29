@@ -40,9 +40,11 @@ harness as a plan file (`build_plan`, passed with `--plan`). Every clip's captur
 the harness's per-clip observations, which returns reason codes rather than a bare boolean.
 
 Normalisation is NOT reimplemented. `native/test/integration/run.py` is imported and its
-`normalize` / `collect_records` / `_sort_key` / `_dumps` are called, so the four volatile keys
-(record_id, trainer_id, captured_date, recognizer_version), the record sort order and the exact
-serialisation are the golden suite's by construction and cannot drift from it.
+`normalize` / `_sort_key` / `_dumps` are called, so the four volatile keys (record_id, trainer_id,
+captured_date, recognizer_version), the record sort order and the exact serialisation are the golden
+suite's by construction and cannot drift from it. Only the reading differs, in `collect_app_records`:
+the goldens hold the recognizer's `recognized.json`, which the app composes into `record.json` and
+deletes, so what the app stores is that result plus the fields in APP_METADATA_KEYS.
 """
 
 from __future__ import annotations
@@ -106,6 +108,25 @@ PER_CLIP_FIELDS = ("clip", "stops", "range_seconds")
 # expect.status as the scenario writes it -> the capture status the app reports.
 EXPECTED_STATUS = {"succeeded": "succeeded", "already_captured": "alreadyCaptured", "failed": "failed"}
 LINK_SLOTS = ("parent1", "parent2")
+
+# The `metadata` fields of a stored record.json that the app writes beside the recognizer's result
+# and no golden states. This is the one list of them; any other field a golden does not have stays in
+# the comparison and is a mismatch, so a field added to the app's `Metadata`
+# (lib/src/chara_detail/chara_detail_record.dart) fails the scenarios until it is judged here.
+#
+# Two more things the app places are deliberately NOT here, because they are judged:
+# `relation_bonus` (the multi-clip goldens state it) and the parent slots of `record_id`
+# (`normalize` drops the key, and `expect_links` reads it off the raw file).
+APP_METADATA_KEYS = (
+    # When the body was written. Set by `composeBodyWrite` as recognized.json is composed.
+    "body_written_at",
+    # The hashes of the images the body was read from, where the game screen falls on them, and the
+    # hash of trainee.jpg. A capture writes none; `placeOnRecord` places the three together the first
+    # time they are needed, which in a scenario is the merge (`_bound` in enhancement_merge.dart).
+    "binding",
+    "geometry",
+    "icon",
+)
 
 
 class ScenarioError(Exception):
@@ -280,7 +301,7 @@ def expectation_failure(golden_text: str, golden: Path) -> str | None:
     SCHEMA as its own key, on the same footing, and not as a golden that happens to be `[]`.
 
     The two neighbouring shapes -- text that is not JSON, and JSON that is not a list of records --
-    are refused by the same function for the same reason: `collect_records` can only ever produce a
+    are refused by the same function for the same reason: `collect_app_records` can only ever produce a
     list, so neither can be an expectation the app could meet, and a bare mismatch would report the
     scenario's own broken input as a recognition failure.
     """
@@ -745,6 +766,22 @@ def _judge_merge(j: Judgement, i: int, want: dict, seen: dict, record_id, disk: 
                                                f"({remaining}, tile {tile})")
 
 
+def collect_app_records(golden_suite, scratch: Path) -> list[dict]:
+    """The recognizer's results in the app's active store, normalised and ordered as the goldens are.
+
+    The app's counterpart of the golden suite's `collect_records`, which reads the `recognized.json`
+    a CLI run leaves. The app leaves none: it composes each into `record.json`, so that is read here
+    and APP_METADATA_KEYS, and nothing else, is taken back out of it.
+    """
+    records = []
+    for path in (scratch / "storage" / "chara_detail" / "active").glob("*/record.json"):
+        record = golden_suite.normalize(json.loads(path.read_text(encoding="utf-8")))
+        for key in APP_METADATA_KEYS:
+            record["metadata"].pop(key, None)
+        records.append(record)
+    return sorted(records, key=golden_suite._sort_key)
+
+
 def read_disk(scratch: Path, record_ids: list[str]) -> dict:
     """What the scratch root holds for each record id, in the shape `judge_clips` reads.
 
@@ -868,11 +905,10 @@ def main() -> int:
             print(f"ERROR {scenario['name']}: {reason}", file=sys.stderr)
         return 2
 
-    # The golden suite's own collection: normalise (drop the four volatile metadata keys), then
-    # sort by canonical content, then serialise. Same functions the committed goldens are compared
-    # with, called on the app's storage tree instead of a `replay` temp dir.
+    # The app's records in the goldens' form: the recognizer's part of each stored record, through the
+    # normalisation, order and serialisation the committed goldens are compared with.
     scratch = app_drive_run.SCRATCH_ROOT.resolve()
-    actual = golden_suite.collect_records(scratch)
+    actual = collect_app_records(golden_suite, scratch)
     actual_text = golden_suite._dumps(actual)
     golden_text = resolve(scenario["golden"]).read_text(encoding="utf-8")
     verdict["records_found"] = len(actual)
