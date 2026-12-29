@@ -772,12 +772,18 @@ def collect_app_records(golden_suite, scratch: Path) -> list[dict]:
     The app's counterpart of the golden suite's `collect_records`, which reads the `recognized.json`
     a CLI run leaves. The app leaves none: it composes each into `record.json`, so that is read here
     and APP_METADATA_KEYS, and nothing else, is taken back out of it.
+
+    A record that cannot be read in that form raises ScenarioError naming the file: it says nothing
+    about what was recognised, so it is not a mismatch.
     """
     records = []
     for path in (scratch / "storage" / "chara_detail" / "active").glob("*/record.json"):
-        record = golden_suite.normalize(json.loads(path.read_text(encoding="utf-8")))
-        for key in APP_METADATA_KEYS:
-            record["metadata"].pop(key, None)
+        try:
+            record = golden_suite.normalize(json.loads(path.read_text(encoding="utf-8")))
+            for key in APP_METADATA_KEYS:
+                record["metadata"].pop(key, None)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
+            raise ScenarioError(f"stored record {path} cannot be read: {type(error).__name__}: {error}") from error
         records.append(record)
     return sorted(records, key=golden_suite._sort_key)
 
@@ -908,7 +914,14 @@ def main() -> int:
     # The app's records in the goldens' form: the recognizer's part of each stored record, through the
     # normalisation, order and serialisation the committed goldens are compared with.
     scratch = app_drive_run.SCRATCH_ROOT.resolve()
-    actual = collect_app_records(golden_suite, scratch)
+    try:
+        actual = collect_app_records(golden_suite, scratch)
+    except ScenarioError as error:
+        verdict["invalid_run"] = [str(error)]
+        (RUNS / f"scenario_result_{tag}.json").write_text(
+            json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"ERROR {scenario['name']}: {error}", file=sys.stderr)
+        return 2
     actual_text = golden_suite._dumps(actual)
     golden_text = resolve(scenario["golden"]).read_text(encoding="utf-8")
     verdict["records_found"] = len(actual)

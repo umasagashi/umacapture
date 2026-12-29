@@ -1209,7 +1209,8 @@ class MainTurnsAnErrorStatusIntoExitTwo(unittest.TestCase):
 
     def run_main(self, status: str, clips: list | None = None, *, stored: dict | None = None,
                  golden_records: list | None = None) -> int:
-        """`main()` over a scratch root whose active store holds `stored` ({record id: record.json}).
+        """`main()` over a scratch root whose active store holds `stored` ({record id: record.json, as an
+        object or, for a file that is not JSON, as its text}).
         The verdict file it wrote is left in `self.verdict` when there is one."""
         import tempfile
         tmp = Path(tempfile.mkdtemp())
@@ -1219,7 +1220,8 @@ class MainTurnsAnErrorStatusIntoExitTwo(unittest.TestCase):
         for record_id, record in (stored or {}).items():
             directory = tmp / "storage/chara_detail/active" / record_id
             directory.mkdir(parents=True)
-            (directory / "record.json").write_text(json.dumps(record), encoding="utf-8")
+            text = record if isinstance(record, str) else json.dumps(record)
+            (directory / "record.json").write_text(text, encoding="utf-8")
         scenario = {"name": "t", "sync": False, "config": {}, "settings": {}, "expect_links": [],
                     "clips": [{"clip": str(tmp / "c.mp4")}], "golden": str(golden)}
 
@@ -1291,6 +1293,19 @@ class MainTurnsAnErrorStatusIntoExitTwo(unittest.TestCase):
                 self.assertEqual(self.run_main("ok", stored={"X": record},
                                                golden_records=[self.GOLDEN_RECORD]), 1)
                 self.assertEqual((self.verdict["records_found"], self.verdict["match"]), (1, False))
+
+    def test_a_stored_record_that_cannot_be_read_is_not_a_mismatch(self):
+        """Red if reading the store let the error out of `main()`: an uncaught exception exits 1, the
+        code of a mismatch, and leaves no verdict file naming the record."""
+        cases = {"cut-off JSON": json.dumps(self.app_record())[:-20],
+                 "no metadata": {"evaluation_value": 12345},
+                 "metadata that is not an object": {**self.app_record(), "metadata": None},
+                 "not an object": []}
+        for name, record in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_main("ok", stored={"X": record},
+                                               golden_records=[self.GOLDEN_RECORD]), 2)
+                self.assertIn("record.json cannot be read", self.verdict["invalid_run"][0])
 
 
 if __name__ == "__main__":
