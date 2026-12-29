@@ -325,10 +325,11 @@ the OAuth client staging already logs in through (One-time preparation, step 8).
 turns sync on after it (item 7).
 
 1. **Google stays in Testing.** The OAuth consent screen keeps the publishing status Testing for
-   the whole production test, so only its test users can log in. In production and brand
-   verification are asked for last (item 9): the review requires the home page to link to the
-   privacy policy, and `https://umacapture.com/privacy/` is published only by a production
-   deployment.
+   the whole production test. That does not keep other people out: Google exempts an app that asks
+   only for `openid` and the email address, as this one does, from the list of test users. What
+   keeps logins closed is `SHARING_ENABLED` `"false"`. In production and brand verification come last
+   (item 9): the review requires the home page to link to the privacy policy, and
+   `https://umacapture.com/privacy/` is published only by a production deployment.
 2. **Count the old shares, and stop unless there are none.** Read the production D1's
    `records`:
 
@@ -368,7 +369,16 @@ turns sync on after it (item 7).
    Without a login, the same `curl` now answers `401` with `{"error":"session_required"}`.
 8. **The first write to the production bucket**: log in with your own account and turn sync on in
    the app.
-9. **Ask Google for In production and brand verification**, now that `/privacy/` is live.
+9. **Switch Google to In production and verify the brand**, now that `/privacy/` is live. In the
+   Google Cloud console, as an owner of the project who is also a verified owner of the domain in
+   Search Console:
+   - Google Auth Platform › Audience: **Publish app**. The scopes asked for need no review.
+   - Google Auth Platform › Branding: the app name, a square logo (120 × 120 px, at most 1 MB), the
+     home page, `/privacy/`, `/terms/` and the authorized domain `umacapture.com`. The support email
+     is shown to users on the consent screen. Then **Verify Branding**, and once it answers that the
+     branding is ready, **Publish branding** within 7 days; after that it has to be verified again.
+   - Without brand verification logins work, and the consent screen shows the domain in place of the
+     name and logo. Changing the name, the logo or a link asks for the verification again.
 
 Each production run, `--dry-run` included, sends the source maps to Sentry, so this order sends
 them at least twice (items 6 and 7).
@@ -1231,10 +1241,11 @@ Worker.
   whole host closes. Production's limit each billing period is its base: $10 as the guard's first
   migration sets it, changed with `limit production --base`. The guard never takes an environment
   out of `tripped`; only `open` does.
-- **Production is run with a base of $40** (`limit production --base 40`, which counts from the next
-  billing period). The base is chosen so that ordinary use meets the daily limits in
-  `server/src/limits.mjs` before it meets the guard. The guard counts at list prices, with nothing
-  taken off for what the plan includes, so at $10 it would close production on use the daily limits
+- **The base chosen for production is $40** (`limit production --base 40`, which counts from the next
+  billing period). `status` shows the base that is set (`base_limit_micros`) and the limit in force
+  (`limit_micros`); check both before opening the site to more users. The base is chosen so that
+  ordinary use meets the daily limits in `server/src/limits.mjs` before it meets the guard. The guard
+  counts at list prices, with nothing taken off for what the plan includes, so at $10 it would close production on use the daily limits
   admit: file sync using up `SYNC_DAILY_ROWS` every day costs $0.60 a day in rows written alone, which
   reaches stage A ($8) in 14 days. Production using up every daily limit for 31 days is estimated at
   about $30, against stage A at $32. That is an estimate, not a guarantee: it assumes about 20 ms of
