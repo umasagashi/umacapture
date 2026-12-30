@@ -308,7 +308,9 @@ screen-capture / ONNX / WinRT stack (OpenCV is allowed):
   `chara_detail/test_factor_recognizer.cpp` (`visibleSelfPrefix`: the missing
   top banner, a fully visible left+right row with a 1-based star, stopping
   before a row whose name or star cell would leave the scroll area, and stopping
-  at the window's factor limit without handing the models a cell past it),
+  at the window's factor limit without handing the models a cell past it; the
+  shipped row window against the measured farthest row and nearest heading; a
+  mouse pointer in the space after a list),
   `chara_detail/test_support_card_recognizer.cpp` (no card top leaves the cards
   and `scan_top` untouched; six cards with 1-based ranks),
   `chara_detail/test_family_tree_recognizer.cpp` (the default family when no tree

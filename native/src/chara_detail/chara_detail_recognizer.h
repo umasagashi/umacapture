@@ -393,7 +393,8 @@ public:
     // The ListFrame describes the list only; it must not leave the factor tab's reading.
     [[nodiscard]] std::optional<ListFrame> alignToList(const Frame &frame, const Rect<double> &scroll_area) const;
 
-    // Reads one factor list (self, parent1 or parent2) from [scan_top] down, advancing [scan_top] past it.
+    // Reads one factor list (self, parent1 or parent2) from [scan_top] down, advancing [scan_top] to where the row
+    // after its last one was looked for. The next list starts vertical_chara_gap below that.
     //
     // [factor_limit], when set, ends the list once it holds that many factors; the cells below are not handed to
     // the models. Only the single-frame read sets it (visibleSelfPrefix). A limited read may stop inside the list,
@@ -408,12 +409,9 @@ public:
     // intersected with the frame). The scan stops at the first cell that does not; a row whose left cell fits and
     // whose right cell does not keeps its left factor and ends the list there.
     //
-    // Why the frame alone is not the bound: a live frame's scroll area ends above the bottom UI, and the row-top
-    // search only asks where the background colour gives way. Measured on player_standard at a 736 px unit, a
-    // faint shadow just below the scroll area's bottom edge (y 1129) has one pixel row (y 1134) one level under
-    // the background range; the search took it for the top of a ninth row, whose cells were the blank bottom UI
-    // and read as a real factor id at low confidence. On friend_standard the sixth row's name cell fits but its
-    // star cell crosses that same edge. Neither is a pixel the stitched record is ever given, because the
+    // Why the frame alone is not the bound: a live frame's scroll area ends above the bottom UI, whose buttons are as
+    // wide and as tall as a card, and a row can be cut by the edge. Measured on friend_standard, the sixth row's name
+    // cell fits but its star cell crosses it. Neither is a pixel the stitched record is ever given, because the
     // stitcher builds it only from this rect. The stitched path passes config.area, which spans the pasted
     // content, so one rule covers both instead of the stitched path relying on its canvas being tall enough.
     [[nodiscard]] std::vector<record::Factor> recognizeOne(
@@ -423,9 +421,34 @@ public:
         PredictionHistory &history,
         std::optional<std::size_t> factor_limit) const;
 
-    [[nodiscard]] std::optional<double> findNext(const Frame &frame, const Point<double> &scan_top_left) const;
+    // The first frame row of a factor card (config.factor_card) in the left column between [scan_top] and the
+    // bottom of [viewport], or nullopt when there is none. A list ends where no card starts within
+    // vertical_factor_gap, which a missed row looks exactly like, and every list after a missed row is read from
+    // the wrong place, so cards are then left below the last list. The stitched read asks this with the [scan_top]
+    // its last list ended at. The single-frame read does not: it stops inside the list by design.
+    //
+    // It does not see a missed right cell in the last row of a list: that list is one factor short and the ones
+    // after it are read in place.
+    [[nodiscard]] std::optional<int>
+    findCardBelow(const Frame &list_frame, const Rect<int> &viewport, double scan_top) const;
+
+    // The top of the row whose card starts within vertical_factor_gap of [scan_top] in [column_rect] (absolute), or
+    // nullopt when no card does, which is how a list ends. Anything smaller than a card in that window is passed
+    // over, so a cursor resting there is neither read as a row nor taken for the end of a list with a row below it.
+    //
+    // The top is where the column's left edge leaves the background, which is what the models' cells are placed
+    // from. When that is farther than factor_card.edge_tolerance from the card's first row, something else covers
+    // the edge, and the card's first row is the top.
+    [[nodiscard]] std::optional<double> findRow(
+        const Frame &list_frame, const Rect<int> &viewport, const Rect<double> &column_rect, double scan_top) const;
 
 private:
+    // The first frame row of a factor card (config.factor_card) inside [viewport] that starts in [first, end), across
+    // [column_rect] (absolute). The one rule for what a card is: a row is read by it and the check below the last list
+    // asks by it.
+    [[nodiscard]] std::optional<int> findCard(
+        const Frame &list_frame, const Rect<int> &viewport, const Rect<double> &column_rect, int first, int end) const;
+
     // findBanner's measurement of the banner's left edge over the frame rows [first_row, end_row), in the frame's
     // pixels; the rule is stated on findBanner.
     [[nodiscard]] std::optional<int> measureBannerLeftEdge(const Frame &frame, int first_row, int end_row) const;
@@ -439,7 +462,7 @@ private:
         Rect<double> star;
     };
 
-    // [column_rect] is the column's absolute (ScreenStart) rect, [top] the row's top as found by findNext.
+    // [column_rect] is the column's absolute (ScreenStart) rect, [top] the row's top as found by findRow.
     [[nodiscard]] FactorCells cellsAt(const Rect<double> &column_rect, double top) const;
 
     [[nodiscard]] record::Factor
@@ -468,6 +491,8 @@ public:
         std::unique_ptr<const recognizer::Predictor<Chara>> character_model,
         std::unique_ptr<const recognizer::Predictor<int>> character_rank_model);
 
+    // Throws when a factor card is left below the last list (FactorRowReader::findCardBelow): the lists read are then
+    // short and their values belong to other rows, so the record must fail rather than be saved.
     void recognize(
         const Frame &frame,
         const RecordInfo &record_info,
@@ -478,6 +503,7 @@ public:
 private:
     [[nodiscard]] record::Character recognizeTrainee(
         const Frame &frame,
+        const Rect<int> &viewport,
         const RecordInfo &record_info,
         const double scan_top,
         CropInfo &crop_info,

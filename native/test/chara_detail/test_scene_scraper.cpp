@@ -279,6 +279,8 @@ recognizer_config::FactorTabConfig readerScanConfig() {
         0.03,  // vertical_chara_gap
         {"factor_rank", rect(0.0, 0.0, 0.05, 0.05)},  // factor_rank
         {unused_module, unused_module},  // trainee_icon
+        {},  // banner_edge
+        {0.4, 0.01, 0.004},  // factor_card
     };
 }
 

@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -67,6 +68,8 @@ recognizer_config::FactorTabConfig factorConfig(double banner_upper_gap = 0.30) 
         0.03,  // vertical_chara_gap
         basicModule("factor_rank"),  // factor_rank
         {basicModule("character"), basicModule("character_rank")},  // trainee_icon
+        {},  // banner_edge
+        {0.4, 0.01, 0.004},  // factor_card
     };
 }
 
@@ -105,8 +108,8 @@ TEST_CASE("visibleSelfPrefix reads a fully visible left+right row and makes the 
 
     cv::Mat mat = solid(200, kWhite);
     band(mat, 15, 20, 10);  // banner, left column (x=0.10 -> pixel 20)
-    band(mat, 15, 20, 20);  // factor row, left column
-    band(mat, 95, 20, 20);  // factor row, right column (x=0.50 -> pixel 100)
+    band(mat, 20, 60, 20);  // factor row, left column (x=0.10-0.40 -> pixels 20-80)
+    band(mat, 100, 60, 20);  // factor row, right column (x=0.50-0.80 -> pixels 100-160)
     const Frame frame = Frame::fixed(mat);
 
     const auto factors = recognizer.visibleSelfPrefix(frame, boundOnly(config.area));
@@ -126,7 +129,7 @@ TEST_CASE("visibleSelfPrefix stops before a row whose cell would fall off the fr
 
     cv::Mat mat = solid(200, kWhite);
     band(mat, 15, 20, 180);  // banner near the bottom, left column
-    band(mat, 15, 20, 186);  // factor row that would clip past the frame bottom
+    band(mat, 20, 60, 186);  // factor row that would clip past the frame bottom
     const Frame frame = Frame::fixed(mat);
 
     const auto factors = recognizer.visibleSelfPrefix(frame, boundOnly(rect(0.0, 0.0, 1.0, 1.2)));
@@ -192,11 +195,13 @@ recognizer_config::FactorTabConfig productionFactorConfig() {
         0.9852 - 0.9111,  // vertical_delta
         0.0555,  // vertical_banner_upper_gap
         0.0481 + 0.0056,  // vertical_banner_bottom_delta
-        0.0129,  // vertical_factor_gap
+        0.018,  // vertical_factor_gap
         1.3704 - 1.3111,  // vertical_chara_gap
         {"factor_rank",
          rect(0.3315 - left_rect.left(), 0.9556 - kScanTop, 0.4259 - left_rect.left(), 0.9833 - kScanTop)},
         {basicModule("character"), basicModule("character_rank")},
+        {},  // banner_edge
+        {0.4, 0.01, 0.004},  // factor_card
     };
 }
 
@@ -325,13 +330,12 @@ std::vector<int> idsOf(const std::vector<record::Factor> &factors) {
 }
 
 TEST_CASE("a stain directly below the scroll area is not read as a row") {
-    // The player_standard shape: the scroll area's edge shadow is one level out of the background range, inside
-    // the next row's search window, so the search finds a "row" there whose cells are the bottom UI. A reader
-    // bounded by the frame reads that phantom row (marker 240, the background under it).
+    // The bottom UI starts inside the next row's search window and is as wide as a card. A reader bounded by the
+    // frame reads a phantom row there, whose cells are the bottom UI.
     const auto config = factorConfig();
     const auto recognizer = makeMarkerRecognizer(config);
     cv::Mat mat = boundTestFrame({{20, 20}, {40, 40}});
-    mat.row(64).setTo(cv::Scalar(190, 190, 190));  // one non-background row, the first row below the area
+    mat.rowRange(64, 68).setTo(cv::Scalar(190, 190, 190));  // the first rows below the area
     const Frame frame = Frame::fixed(mat);
 
     const auto factors = recognizer.visibleSelfPrefix(frame, boundOnly(scrollAreaTo(64)));
@@ -486,7 +490,7 @@ TEST_CASE("the stitched recognition stops at config.area as well") {
         constantPredictor<int>("character_rank", 0),
     };
     cv::Mat mat = boundTestFrame({{20, 20}, {40, 40}});
-    mat.row(64).setTo(cv::Scalar(190, 190, 190));
+    mat.rowRange(64, 68).setTo(cv::Scalar(190, 190, 190));
     const Frame frame = Frame::fixed(mat);
     record::CharaDetailRecord record{};
     CropInfo crop_info;
@@ -631,6 +635,77 @@ TEST_CASE("a banner edge that cannot be measured leaves the list at its nominal 
     CHECK(idsOf(reader.visibleSelfPrefix(frame, boundOnly(config.area))) == std::vector<int>{kListMarker});
 }
 
+TEST_CASE("the shipped row window reaches the farthest measured row and stops short of the next heading") {
+    // The narrowest supported unit, 540, where the two distances are closest: a row was measured up to 48 px below
+    // the row above it, and the next person's heading no nearer than 51 px below the last row.
+    const auto config =
+        json_util::read(std::filesystem::path(TEST_ASSET_CONFIG_DIR) / "chara_detail" / "recognizer.json")
+            .get<recognizer_config::CharaDetailRecognizerConfig>()
+            .factor_tab;
+    const auto recognizer = makeMarkerRecognizer(config);
+    const auto px = [](double v) { return static_cast<int>(std::lround(v * kShiftedUnit)); };
+    const int left = px(config.left_rect.left()), right = px(config.right_rect.left());
+    const int banner_top = px(config.area.top()) + 10;
+    const int first_row = banner_top + px(config.vertical_banner_bottom_delta) + 2;
+    const int second_row = first_row + 48;
+
+    cv::Mat mat(1200, kShiftedUnit, CV_8UC3, cv::Scalar(245, 245, 245));
+    slab(mat, px(config.banner_edge.nominal_left), 510, banner_top, banner_top + 16, 70);
+    slab(mat, left, left + 160, first_row, first_row + 36, 11);
+    slab(mat, right, right + 160, first_row, first_row + 36, 12);
+    slab(mat, left, left + 160, second_row, second_row + 36, 21);
+    slab(mat, right, right + 160, second_row, second_row + 36, 22);
+    slab(mat, left, right + 160, second_row + 51, second_row + 71, 99);  // the next person's heading
+
+    const auto factors = recognizer.visibleSelfPrefix(Frame::fixed(mat), boundOnly(config.area));
+
+    CHECK(idsOf(factors) == std::vector<int>{11, 12, 21, 22});
+}
+
+TEST_CASE("a mouse pointer in the space after a list is not read as a factor") {
+    // The first list has an even number of factors, so the next thing looked for is a row in the left column. A
+    // pointer there, read as a row, would add a factor to this list and start the next one a row too low.
+    const auto config =
+        json_util::read(std::filesystem::path(TEST_ASSET_CONFIG_DIR) / "chara_detail" / "recognizer.json")
+            .get<recognizer_config::CharaDetailRecognizerConfig>()
+            .factor_tab;
+    auto rows = std::make_shared<const FactorRowReader>(
+        config, markerFactorPredictor(), constantPredictor<int>("factor_rank", 0));
+    const FactorTabRecognizer recognizer{
+        config,
+        rows,
+        constantPredictor<Chara>("character", Chara{}),
+        constantPredictor<int>("character_rank", 0),
+    };
+    const auto px = [](double v) { return static_cast<int>(std::lround(v * kShiftedUnit)); };
+    const int left = px(config.left_rect.left()), right = px(config.right_rect.left());
+    const int banner_top = px(config.area.top()) + 10;
+    const int first_row = banner_top + px(config.vertical_banner_bottom_delta) + 2;
+    const int list_step = px(config.vertical_delta + config.vertical_chara_gap) + 4;
+
+    cv::Mat mat(1200, kShiftedUnit, CV_8UC3, cv::Scalar(245, 245, 245));
+    slab(mat, px(config.banner_edge.nominal_left), 510, banner_top, banner_top + 16, 70);
+    for (int list = 0; list < 3; list++) {
+        const int top = first_row + list * list_step;
+        slab(mat, left, left + 160, top, top + 36, 10 * (list + 1) + 1);
+        slab(mat, right, right + 160, top, top + 36, 10 * (list + 1) + 2);
+    }
+    // The standard arrow's silhouette, its tip on the scan line and 48 px below the row: where a next row can start.
+    const cv::Point tip{left, first_row + 48};
+    const std::vector<cv::Point> arrow{
+        tip, tip + cv::Point{0, 17}, tip + cv::Point{4, 13}, tip + cv::Point{7, 19}, tip + cv::Point{11, 11}};
+    cv::fillConvexPoly(mat, arrow, cv::Scalar(28, 28, 28));
+
+    record::CharaDetailRecord record{};
+    CropInfo crop_info;
+    PredictionHistory history;
+    recognizer.recognize(Frame::fixed(mat), RecordInfo{"record", record::Standard}, record, crop_info, history);
+
+    CHECK(idsOf(record.factors.self) == std::vector<int>{11, 12});
+    CHECK(idsOf(record.factors.parent1) == std::vector<int>{21, 22});
+    CHECK(idsOf(record.factors.parent2) == std::vector<int>{31, 32});
+}
+
 TEST_CASE("FactorRowReader never lets two callers into one of its models at once") {
     // THE PROPERTY THE SHARING RESTS ON. One reader serves two stages on two threads (the recognizer and the scene
     // scraper), and a model instance must never be entered twice at once (recognizer::Model::predict mutates
@@ -668,8 +743,8 @@ TEST_CASE("FactorRowReader never lets two callers into one of its models at once
 
     cv::Mat mat = solid(200, kWhite);
     band(mat, 15, 20, 10);  // banner
-    band(mat, 15, 20, 20);  // factor row, left column
-    band(mat, 95, 20, 20);  // factor row, right column
+    band(mat, 20, 60, 20);  // factor row, left column
+    band(mat, 100, 60, 20);  // factor row, right column
     const Frame frame = Frame::fixed(mat);
 
     constexpr int kThreads = 4;

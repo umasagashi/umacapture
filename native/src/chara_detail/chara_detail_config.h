@@ -426,6 +426,18 @@ struct BannerEdgeConfig {
     EXTENDED_JSON_TYPE_NDC(BannerEdgeConfig, nominal_left, search_from, search_to, deadband);
 };
 
+// What a factor card is (FactorRowReader::findCard): at least `min_height` of consecutive rows (normalized), each with
+// at least `min_coverage` of the column's pixels outside the background. `edge_tolerance` (normalized) is how far from
+// the card's first row the scan line may leave the background and still be on the card's top edge
+// (FactorRowReader::findRow).
+struct FactorCardConfig {
+    double min_coverage;
+    double min_height;
+    double edge_tolerance;
+
+    EXTENDED_JSON_TYPE_NDC(FactorCardConfig, min_coverage, min_height, edge_tolerance);
+};
+
 struct FactorTabConfig {
     std::string module_path;
     Range<Color> bg_color;
@@ -443,6 +455,8 @@ struct FactorTabConfig {
 
     BannerEdgeConfig banner_edge;
 
+    FactorCardConfig factor_card;
+
     EXTENDED_JSON_TYPE_NDC(
         FactorTabConfig,
         module_path,
@@ -457,7 +471,8 @@ struct FactorTabConfig {
         vertical_chara_gap,
         factor_rank,
         trainee_icon,
-        banner_edge);
+        banner_edge,
+        factor_card);
 };
 
 struct SupportCardRankConfig {

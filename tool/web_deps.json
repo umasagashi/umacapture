@@ -341,8 +341,8 @@
       }
     },
     "wasm/umacapture_core.js": {
-      "sha256": "7732af1f8eaa559ac40bf79a95b1eb2e64e62816b9e460276a78971c45c32096",
-      "bytes": 127329,
+      "sha256": "8f828e237b6160972f2764b1d1bd91c402e82e89ec223b04df404d3663dfcdcb",
+      "bytes": 127550,
       "origin": "in-tree",
       "build": {
         "script": "native/wasm/build.sh",
@@ -352,7 +352,7 @@
         "emsdk_release": "1b8b2456bf3f54fd6e47d55a82dde7752978a40f",
         "opencv_wasm": "4.13.0",
         "sources": {
-          "digest": "c088a12bed610c5a684b223bd4a9fe83455852a5a78ed2e4acbe692b2c0f4c09",
+          "digest": "2d16c811abe2563214c75f194c5b64382addfde1e1fd6204b9ca997947977286",
           "roots": ["native/src", "native/vendor", "native/wasm"],
           "extensions": [".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".sh"],
           "exclude": [
@@ -374,8 +374,8 @@
       }
     },
     "wasm/umacapture_core.wasm": {
-      "sha256": "f349470ec1d10bd63903094ff92912e34c2042fe601d7e8568f0b2b54ec195a7",
-      "bytes": 3781948,
+      "sha256": "e6f7dd81228ed5541ec98287fa478873265dc1e83c95d155829d3d34041cdfdf",
+      "bytes": 3787672,
       "origin": "in-tree",
       "build": {
         "script": "native/wasm/build.sh",
@@ -385,7 +385,7 @@
         "emsdk_release": "1b8b2456bf3f54fd6e47d55a82dde7752978a40f",
         "opencv_wasm": "4.13.0",
         "sources": {
-          "digest": "c088a12bed610c5a684b223bd4a9fe83455852a5a78ed2e4acbe692b2c0f4c09",
+          "digest": "2d16c811abe2563214c75f194c5b64382addfde1e1fd6204b9ca997947977286",
           "roots": ["native/src", "native/vendor", "native/wasm"],
           "extensions": [".c", ".cc", ".cpp", ".h", ".hpp", ".inl", ".sh"],
           "exclude": [
