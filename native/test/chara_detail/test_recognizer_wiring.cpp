@@ -276,6 +276,32 @@ TEST_CASE("a re-recognized record is saved to recognized.json with the app's rec
     std::filesystem::remove_all(root, ignored);
 }
 
+TEST_CASE("a new record with a factor card left below its last list fails instead of entering the store") {
+    // The reading ended before the card, so its lists are short. Without the card the same tabs are recognized and
+    // stored (the resize case below).
+    const auto root = freshRoot("leftover_card");
+    const auto assembly_dir = root / "assembly" / "short_record";
+    writeModules(root);
+    writeStitchedTabs(assembly_dir);
+    // The three searches after the only row end within 160 px of its top; this card starts 200 px below it.
+    auto mat = factorTabFrame();
+    mat(cv::Rect(175, kContentTop + 261, 235, 48)).setTo(cv::Scalar(180, 180, 180));
+    Frame::fixed(mat).save(assembly_dir / "factor.png");
+
+    {
+        Wiring wiring(root);
+        wiring.recognize_ready->send(RecordInfo{"short_record", record::RecordType::Standard});
+        REQUIRE(wiring.failed.size() == 1);
+        CHECK(wiring.failed[0].record_id == "short_record");
+        CHECK(wiring.recognized.empty());
+    }
+    CHECK_FALSE(std::filesystem::exists(root / "active" / "short_record"));
+    CHECK_FALSE(std::filesystem::exists(assembly_dir / "recognized.json"));
+
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
 TEST_CASE("prediction.json copies the side JSONs' resize facts, on capture and again on re-recognition") {
     const auto root = std::filesystem::temp_directory_path()
                       / ("uma_recognizer_wiring_frame_resize_" + std::to_string(std::random_device{}()));

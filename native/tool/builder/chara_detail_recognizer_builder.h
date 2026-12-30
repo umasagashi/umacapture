@@ -93,7 +93,7 @@ private:
             0.9852 - 0.9111,
             0.0555,
             0.0481 + 0.0056,
-            0.0129,
+            factorRowGap(),
             1.3704 - 1.3111,
             {
                 getModulePath("factor_rank"),
@@ -112,6 +112,32 @@ private:
                 },
             },
             factorBannerEdge(),
+            factorCard(),
+        };
+    }
+
+    // How far below its earliest place a factor row is looked for (FactorRowReader::findRow); a list ends when
+    // no card starts there. The window's last pixel has to lie past the farthest real row and short of the next
+    // person's heading. Measured on 3,304 stitched factor images at 16 units from 540 to 1080: at 540 the farthest
+    // row starts 48 px below the row above it and the nearest heading 51 px, so this value, whose last pixel is 49,
+    // has one pixel to spare on either side. At 720 the three are 62, 68 and 65 px.
+    [[nodiscard]] static double factorRowGap() { return 0.018; }
+
+    // What a factor card is, for the row search and for the check below the last list (FactorRowReader::findCard).
+    // On the images above every pair of a coverage from 0.3 to 0.6 and a height from 0.005 to 0.015 reads the same
+    // counts; from a height of 0.02 real cards are refused, first the ones with something drawn over all but their top
+    // rows. A card covers about 0.75 to 1 of its column, because the light end of its gradient is background, and
+    // compression takes single rows of it down to 0.5. The pair has to stay above a mouse pointer, which is what it
+    // keeps out: at 540, three times the standard size, its widest row covers 0.27 of the column. The same pointer over
+    // a card leaves about half of the column covered, so the coverage has to stay below that too.
+    //
+    // The scan line leaves the background on the card's first covered row on 99.6 % of 258,303 rows read, and within
+    // 2 px of it wherever no pointer lies over the edge; edge_tolerance is 2 px at 540.
+    [[nodiscard]] static FactorCardConfig factorCard() {
+        return {
+            0.4,  // min_coverage
+            0.01,  // min_height
+            0.004,  // edge_tolerance
         };
     }
 

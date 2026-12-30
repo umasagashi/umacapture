@@ -255,12 +255,21 @@ void FactorTabRecognizer::recognize(
     // Every list is read in full: the limit belongs to the single-frame read only (SelfFactorWindow), and each
     // list here starts where the one before it ended, which a limited read would not reach.
     const auto self = rows->recognizeOne(list->frame, list->viewport, current_y, history, std::nullopt);
+    current_y += config.vertical_chara_gap;
     const auto parent1 = rows->recognizeOne(list->frame, list->viewport, current_y, history, std::nullopt);
+    current_y += config.vertical_chara_gap;
     const auto parent2 = rows->recognizeOne(list->frame, list->viewport, current_y, history, std::nullopt);
+
+    if (const auto card_y = rows->findCardBelow(list->frame, list->viewport, current_y)) {
+        throw std::runtime_error(
+            "a factor card at y=" + std::to_string(card_y.value()) + " is left below the last list (read "
+            + std::to_string(self.size()) + "/" + std::to_string(parent1.size()) + "/" + std::to_string(parent2.size())
+            + " factors)");
+    }
 
     record.factors = {self, parent1, parent2};
 
-    record.trainee = recognizeTrainee(list->frame, record_info, scan_top, crop_info, history);
+    record.trainee = recognizeTrainee(list->frame, list->viewport, record_info, scan_top, crop_info, history);
 }
 
 std::vector<record::Factor>
@@ -376,12 +385,13 @@ std::optional<int> FactorRowReader::measureBannerLeftEdge(const Frame &frame, in
 
 record::Character FactorTabRecognizer::recognizeTrainee(
     const Frame &frame,
+    const Rect<int> &viewport,
     const RecordInfo &record_info,
     const double scan_top,
     CropInfo &crop_info,
     PredictionHistory &history) const {
     const auto &anchor = frame.anchor();
-    const auto reference_top = rows->findNext(frame, anchor.absolute(config.left_rect).topLeft().withY(scan_top));
+    const auto reference_top = rows->findRow(frame, viewport, anchor.absolute(config.left_rect), scan_top);
     if (!reference_top.has_value()) {
         log_warning("Failed to find reference point for trainee icon.");
         return {};
@@ -445,7 +455,7 @@ std::vector<record::Factor> FactorRowReader::recognizeOne(
         }
 
         // Find next row of LEFT column.
-        const auto left_column_y = findNext(frame, left_rect.topLeft().withY(current_scan_top));
+        const auto left_column_y = findRow(frame, viewport, left_rect, current_scan_top);
         if (!left_column_y) {
             break;
         }
@@ -460,7 +470,7 @@ std::vector<record::Factor> FactorRowReader::recognizeOne(
         }
 
         // Find next row of RIGHT column.
-        const auto right_column_y = findNext(frame, right_rect.topLeft().withY(current_scan_top));
+        const auto right_column_y = findRow(frame, viewport, right_rect, current_scan_top);
         if (!right_column_y) {
             break;
         }
@@ -471,12 +481,59 @@ std::vector<record::Factor> FactorRowReader::recognizeOne(
         factors.push_back(predictFactor(frame, right_cells, history));
     }
 
-    scan_top += config.vertical_chara_gap;
     return factors;
 }
 
-std::optional<double> FactorRowReader::findNext(const Frame &frame, const Point<double> &scan_top_left) const {
-    return searchVertical(frame, config.bg_color, scan_top_left, config.vertical_factor_gap);
+std::optional<int>
+FactorRowReader::findCardBelow(const Frame &list_frame, const Rect<int> &viewport, double scan_top) const {
+    const auto anchor = list_frame.anchor();
+    const auto column = anchor.absolute(config.left_rect);
+    const int first = anchor.mapToFrame(column.topLeft().withY(scan_top)).y();
+    return findCard(list_frame, viewport, column, first, viewport.bottom());
+}
+
+std::optional<double> FactorRowReader::findRow(
+    const Frame &list_frame, const Rect<int> &viewport, const Rect<double> &column_rect, double scan_top) const {
+    const auto anchor = list_frame.anchor();
+    const auto scan_start = column_rect.topLeft().withY(scan_top);
+    const int first = anchor.mapToFrame(scan_start).y();
+    const auto card = findCard(
+        list_frame, viewport, column_rect, first, first + anchor.scaleToPixels(config.vertical_factor_gap));
+    if (!card) {
+        return std::nullopt;
+    }
+
+    const auto edge = searchVertical(list_frame, config.bg_color, scan_start, config.vertical_factor_gap);
+    const double card_top = anchor.mapFromFrame(Point<int>{0, card.value()}).y();
+    return edge && std::abs(edge.value() - card_top) <= config.factor_card.edge_tolerance ? edge.value() : card_top;
+}
+
+std::optional<int> FactorRowReader::findCard(
+    const Frame &list_frame, const Rect<int> &viewport, const Rect<double> &column_rect, int first, int end) const {
+    const auto anchor = list_frame.anchor();
+    const int left = std::max(anchor.mapToFrame(column_rect.topLeft()).x(), viewport.left());
+    const int right = std::min(anchor.mapToFrame(column_rect.bottomRight()).x(), viewport.right());
+    if (right <= left) {
+        return std::nullopt;
+    }
+    const double min_covered = config.factor_card.min_coverage * (right - left);
+    const int min_rows = anchor.scaleToPixels(config.factor_card.min_height);
+
+    int start = std::max(first, viewport.top());
+    for (int y = start; start < end && y < viewport.bottom(); y++) {
+        int covered = 0;
+        for (int x = left; x < right; x++) {
+            if (!list_frame.isIn(config.bg_color, anchor.mapFromFrame(Point<int>{x, y}))) {
+                covered++;
+            }
+        }
+        if (covered < min_covered) {
+            start = y + 1;
+        } else if (y - start + 1 >= min_rows) {
+            return start;
+        }
+    }
+    return std::nullopt;
 }
 
 FactorRowReader::FactorCells FactorRowReader::cellsAt(const Rect<double> &column_rect, double top) const {
