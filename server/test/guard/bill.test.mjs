@@ -450,6 +450,49 @@ describe("guard billing reconciliation", () => {
     assert.deepEqual([r.to, r.openUntil, r.verdict], [d, null, "no_row"]);
   });
 
+  describe("a day whose requests row alone is missing", () => {
+    const d = D("2026-12-26");
+    const nowSec = D("2026-12-28") + 12 * HOUR;
+    // The guard's own Cron runs and nothing else: the ledger counts them as requests, the bill does not.
+    const quiet = { requests: 1_494, cpu_ms: 60_000, rows_read: 3_000_000, rows_written: 20_000 };
+    const without = (usage, ...metrics) => Object.fromEntries(Object.entries(usage).filter(([m]) => !metrics.includes(m)));
+    const judgeDay = (first, next, ledger = quiet) => run({ toS: d, result: [...dayRows(d, first), ...dayRows(d + DAY, next)], nowSec, ledgerDay: () => ({ ...ledger }) });
+
+    test("is read as 0 requests: the attempt moves the reach and open_until_s past it", async () => {
+      await seedLedger(d, nowSec, quiet);
+      await setReach(d);
+      const r = await attempt(fakeBill(answer([...dayRows(d, without(quiet, "requests")), ...dayRows(d + DAY, quiet)])), nowSec);
+      assert.deepEqual([r.advanced, r.mismatch], [true, null]);
+      assert.equal((await billRow()).to_s, d + DAY);
+      assert.equal(await openUntil(), d + DAY + cfg.T_R_S);
+    });
+
+    test("is read as 0 on two such days in a row, by the requests row of the day after both", () => {
+      const result = [...dayRows(d, without(quiet, "requests")), ...dayRows(d + DAY, without(quiet, "requests")), ...dayRows(d + 2 * DAY, quiet)];
+      const r = run({ toS: d, result, nowSec: nowSec + DAY, ledgerDay: () => ({ ...quiet }) });
+      assert.deepEqual([r.to, r.verdict], [d + 2 * DAY, "no_row"]);
+    });
+
+    test("is no row when any other metric's row is missing too", () => {
+      for (const m of ["cpu_ms", "rows_read", "rows_written"]) {
+        // Requests read as 0 would disagree with this ledger: no_row shows they are not read at all.
+        const r = judgeDay(without(quiet, "requests", m), quiet, { ...quiet, requests: USAGE.requests });
+        assert.deepEqual([r.to, r.openUntil, r.verdict], [d, null, "no_row"], m);
+      }
+    });
+
+    test("is no row until a newer day has a requests row", () => {
+      const r = judgeDay(without(quiet, "requests"), without(quiet, "requests"));
+      assert.deepEqual([r.to, r.openUntil, r.verdict], [d, null, "no_row"]);
+    });
+
+    test("is a mismatch with a bill of 0 when the ledger's requests exceed the tolerance", () => {
+      const r = judgeDay(without(quiet, "requests"), quiet, { ...quiet, requests: USAGE.requests });
+      assert.deepEqual([r.to, r.openUntil, r.verdict], [d, null, "mismatch"]);
+      assert.deepEqual(r.detail, { day: "2026-12-26", metric: "requests", bill: 0, ledger: USAGE.requests });
+    });
+  });
+
   test("an answer with storage, retired and included rows only, no reconciled row, passes nothing even with a ledger within a", () => {
     const d = D("2026-10-30");
     const result = [d, d + DAY].flatMap((x) => [row(...STORAGE, x, 0.0019), ...[...RETIRED, ...INCLUDED].map(([n, u]) => row(n, u, x, 1))]);

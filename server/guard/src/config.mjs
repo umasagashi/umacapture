@@ -89,6 +89,14 @@ export const CFG = Object.freeze({
   /** The ledger's metrics billing reconciliation compares, day by day. */
   METRICS: Object.freeze(["requests", "cpu_ms", "rows_read", "rows_written"]),
   /**
+   * The metrics whose usage can be 0 on a whole day, for which the bill then holds no row: a missing row of
+   * one of these is read as 0 once the bill shows the day is there (`billed` in bill.mjs). Only requests: a
+   * Cron run is not billed as a request, so a day on which no request reaches a Worker has none. The guard
+   * itself runs every minute and uses CPU time and reads and writes rows, so no day has 0 of the others, and
+   * a missing row of theirs is missing evidence.
+   */
+  ZERO_WHEN_ABSENT: Object.freeze(["requests"]),
+  /**
    * Every kind of Billable Usage row the account is expected to see, keyed by `billKey(ServiceName,
    * ConsumedUnit)` (exact match; an empty unit is the empty string). A kind not listed stops reconciliation.
    *  - `reconcile`: the same quantity as one ledger metric; `ConsumedQuantity x multiplier` is compared with it.

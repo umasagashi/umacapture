@@ -1309,13 +1309,19 @@ within 10% of the ledger plus $0.01 a day (`BILL_TAU`, `BILL_A_MICROS`).
 
 - A day passes only when the bill also holds a later day of the same metric. A day's rows arrive
   some hours after it ends, so a try normally passes the day before yesterday.
+- A day on which no billable request reached a Worker (the whole site blocked, for one) has no row for
+  requests: the runs of Cron triggers are not billed as requests. Requests then count as 0 and are
+  compared with the ledger as usual, provided the bill holds that day's rows for the other three metrics
+  and a later day's row for requests. A missing row of another metric is never read as 0
+  (`ZERO_WHEN_ABSENT` in `server/guard/src/config.mjs`): the guard's own runs use all three every day.
 - Each day that passes moves the reach (`guard_bill.to_s`) past it, and production's
   `open_until_s` to the end of that day plus `T_R`, 7 days. Production's times in rule G never go
   past `open_until_s`.
-- A day that disagrees (`bill_mismatch`), or for which the bill or the ledger has nothing, stops the
-  walk; no day is skipped. A bill that cannot be read (`bill_unreadable`) or that holds a kind of row
-  the guard does not know (`bill_unmapped`, `BILL_CLASS` in `server/guard/src/config.mjs`: a new
-  way of being billed outside the ledger) stops it too. R2's operations are let through while a
+- A day that disagrees (`bill_mismatch`), or for which the bill (but for requests, as above) or the
+  ledger has nothing, stops the walk; no day is skipped. A bill that cannot be read
+  (`bill_unreadable`) or that holds a kind of row the guard does not know (`bill_unmapped`,
+  `BILL_CLASS` in `server/guard/src/config.mjs`: a new way of being billed outside the ledger) stops
+  it too. R2's operations are let through while a
   billing period's total stays within what the plan includes, which bills nothing.
 - If reconciliation stays stopped, production closes `T_R` after the end of the last day that
   matched; `lease_closing_soon` is sent 48 hours (`RENEW_WARN_S`) before. Should reconciliation

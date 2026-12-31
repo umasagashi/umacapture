@@ -1,8 +1,10 @@
 // Billing reconciliation: the Billable Usage API's rows (the bill) compared with the guard's ledger, one
 // UTC day and one metric at a time. A day whose four metrics all agree moves guard_bill.to_s past it, and
 // production's open_until_s to that point + T_R_S. A day that disagrees or lacks evidence stops the walk;
-// no day is skipped. Production stays open until open_until_s, so a bill the guard cannot read or match
-// closes production T_R_S after the last day that matched.
+// no day is skipped. A missing row is missing evidence, except for a metric that can be 0 on a whole day
+// (cfg.ZERO_WHEN_ABSENT) on a day whose other metrics all have their rows.
+// Production stays open until open_until_s, so a bill the guard cannot read or match closes production
+// T_R_S after the last day that matched.
 //
 // The request to the API is made by a function the caller hands in (`fetchBill`); nothing here sends one.
 
@@ -96,8 +98,8 @@ export function parseBill({ status, body, cfg }) {
 
 /**
  * The bill's quantity per day and metric, from the rows of reconciled kinds only: a Map from a day's first
- * instant to `{ metric: ConsumedQuantity x multiplier, summed }`. A (day, metric) with no row has no entry;
- * it is never 0. `rows` passed parseBill.
+ * instant to `{ metric: ConsumedQuantity x multiplier, summed }`. A (day, metric) with no row has no entry,
+ * not a 0; what a missing entry means is for `billed` to say. `rows` passed parseBill.
  */
 export function groupByDayAndMetric(rows, cfg) {
   const bill = new Map();
@@ -113,16 +115,28 @@ export function groupByDayAndMetric(rows, cfg) {
 }
 
 /**
- * One metric of one day: "pass" when the bill has the day's row and a newer day's row of the same metric
- * and both sides agree within BILL_TAU x ledger + BILL_A_MICROS (in micro-USD at the metric's price, both
- * directions); "fail" when both rows are there and they do not agree; "none" otherwise.
+ * The quantity the bill holds for one metric of one day, or undefined while it cannot say: always undefined
+ * without a newer day's row of the same metric; the day's row when there is one; 0 when there is none, the
+ * metric is one of cfg.ZERO_WHEN_ABSENT and every other metric has its row for the day.
  */
-export function judge(m, d, bill, led, cfg) {
-  const q = bill.get(d)?.[m];
-  if (q === undefined) return "none";
+export function billed(m, d, bill, cfg) {
   let newer = false;
   for (const [day, metrics] of bill) if (day > d && metrics[m] !== undefined) newer = true;
-  if (!newer) return "none";
+  if (!newer) return undefined;
+  const day = bill.get(d);
+  if (day?.[m] !== undefined) return day[m];
+  const othersThere = cfg.METRICS.every((k) => k === m || day?.[k] !== undefined);
+  return cfg.ZERO_WHEN_ABSENT.includes(m) && othersThere ? 0 : undefined;
+}
+
+/**
+ * One metric of one day: "none" when the bill cannot say (`billed` undefined); "pass" when both sides agree
+ * within BILL_TAU x ledger + BILL_A_MICROS (in micro-USD at the metric's price, both directions); "fail"
+ * when they do not.
+ */
+export function judge(m, d, bill, led, cfg) {
+  const q = billed(m, d, bill, cfg);
+  if (q === undefined) return "none";
   const xBill = q * cfg.PRICE_MICROS[m];
   const xLed = led[m] * cfg.PRICE_MICROS[m];
   return Math.abs(xBill - xLed) <= cfg.BILL_TAU * xLed + cfg.BILL_A_MICROS ? "pass" : "fail";
@@ -131,9 +145,9 @@ export function judge(m, d, bill, led, cfg) {
 /**
  * Walks the days from `toS` (00:00 UTC) while every metric of a day passes, stopping at the first day that
  * has not ended, whose ledger is incomplete (`ledgerDay(d)` null), that disagrees (`mismatch`, with the
- * first disagreeing metric) or that lacks a row (`no_row`). Returns the new reach `to`, `openUntil` (`to +
- * T_R_S` when `to` moved, else null) and the verdict of the day it stopped at. `to` never passes nowSec, so
- * openUntil never passes nowSec + T_R_S. A `toS` that is not 00:00 UTC moves nothing.
+ * first disagreeing metric) or that lacks a row it needs (`no_row`, see `billed`). Returns the new
+ * reach `to`, `openUntil` (`to + T_R_S` when `to` moved, else null) and the verdict of the day it stopped
+ * at. `to` never passes nowSec, so openUntil never passes nowSec + T_R_S. A `toS` that is not 00:00 UTC moves nothing.
  */
 export function reconcile({ toS, rows, ledgerDay, nowSec, cfg }) {
   if (!Number.isSafeInteger(toS) || toS % DAY_S !== 0) return { to: toS, openUntil: null, verdict: "bad_reach", detail: null };
@@ -154,7 +168,7 @@ export function reconcile({ toS, rows, ledgerDay, nowSec, cfg }) {
     if (failed >= 0) {
       const m = cfg.METRICS[failed];
       verdict = "mismatch";
-      detail = { day: dayOf(d), metric: m, bill: bill.get(d)[m], ledger: led[m] };
+      detail = { day: dayOf(d), metric: m, bill: billed(m, d, bill, cfg), ledger: led[m] };
       break;
     }
     if (js.includes("none")) {
